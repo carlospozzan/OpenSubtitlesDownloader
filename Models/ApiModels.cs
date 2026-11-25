@@ -59,6 +59,9 @@ public class SubtitleAttributes
     [JsonPropertyName("download_count")]
     public int DownloadCount { get; set; }
 
+    [JsonPropertyName("new_download_count")]
+    public int NewDownloadCount { get; set; }
+
     [JsonPropertyName("ratings")]
     public float Ratings { get; set; }
 
@@ -71,14 +74,62 @@ public class SubtitleAttributes
     [JsonPropertyName("machine_translated")]
     public bool MachineTranslated { get; set; }
 
+    [JsonPropertyName("ai_translated")]
+    public bool AiTranslated { get; set; }
+
+    [JsonPropertyName("hearing_impaired")]
+    public bool HearingImpaired { get; set; }
+
+    [JsonPropertyName("hd")]
+    public bool Hd { get; set; }
+
+    [JsonPropertyName("from_trusted")]
+    public bool FromTrusted { get; set; }
+
+    [JsonPropertyName("foreign_parts_only")]
+    public bool ForeignPartsOnly { get; set; }
+
+    [JsonPropertyName("comments")]
+    public string Comments { get; set; } = string.Empty;
+
     [JsonPropertyName("moviehash_match")]
     public bool MoviehashMatch { get; set; }
 
     [JsonIgnore]
     public int ReleaseMatchScore { get; set; }
 
+    [JsonPropertyName("feature_details")]
+    public FeatureDetails? FeatureDetails { get; set; }
+
     [JsonPropertyName("files")]
     public List<SubtitleFile> Files { get; set; } = new();
+}
+
+public class FeatureDetails
+{
+    [JsonPropertyName("feature_id")]
+    public int FeatureId { get; set; }
+
+    [JsonPropertyName("feature_type")]
+    public string FeatureType { get; set; } = string.Empty;
+
+    [JsonPropertyName("year")]
+    public int Year { get; set; }
+
+    [JsonPropertyName("title")]
+    public string Title { get; set; } = string.Empty;
+
+    [JsonPropertyName("movie_name")]
+    public string MovieName { get; set; } = string.Empty;
+
+    [JsonPropertyName("season_number")]
+    public int? SeasonNumber { get; set; }
+
+    [JsonPropertyName("episode_number")]
+    public int? EpisodeNumber { get; set; }
+
+    [JsonPropertyName("parent_title")]
+    public string ParentTitle { get; set; } = string.Empty;
 }
 
 public class SubtitleFile

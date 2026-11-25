@@ -325,8 +325,8 @@ public partial class MainForm : Form
 
             if (!hashSelected && subs.Any())
             {
-                var bestSub = subs.OrderByDescending(s => s.Attributes.ReleaseMatchScore).First();
-                if (bestSub.Attributes.ReleaseMatchScore > 0 && bestSub.Attributes.Files.Any())
+                var bestSub = subs.First();
+                if (bestSub.Attributes.ReleaseMatchScore > 0 && !bestSub.Attributes.ForeignPartsOnly && bestSub.Attributes.Files.Any())
                 {
                     if (!_selectedSubtitlesPerFile.ContainsKey(file))
                     {
@@ -384,7 +384,7 @@ public partial class MainForm : Form
                         sub.Attributes.Ratings,
                         sub.Attributes.Fps,
                         sub.Attributes.Format,
-                        sub.Attributes.MachineTranslated,
+                        sub.Attributes.MachineTranslated || sub.Attributes.AiTranslated,
                         sub.Attributes.MoviehashMatch,
                         file.FileId, 
                         sub

@@ -86,41 +86,50 @@ public class SubtitleDownloaderService
         if (!apiError)
         {
             string fileName = Path.GetFileName(filePath);
-            var tvInfo = SubtitleMatcher.ParseTvShowInfo(fileName.ToLowerInvariant());
+            var mediaInfo = SubtitleMatcher.ParseMediaInfo(fileName);
+            string searchTitle = string.IsNullOrWhiteSpace(mediaInfo.Title)
+                ? Path.GetFileNameWithoutExtension(fileName)
+                : mediaInfo.Title;
 
-            if (tvInfo.HasValue)
+            if (mediaInfo.Season.HasValue && mediaInfo.Episode.HasValue)
             {
-                string baseTitle = SubtitleMatcher.ExtractBaseTitle(fileName.ToLowerInvariant());
-                if (!string.IsNullOrEmpty(baseTitle))
+                _logger.LogInformation("Searching by series name and episode to provide alternatives.");
+                var seriesResult = await _apiService.SearchBySeriesAsync(searchTitle, mediaInfo.Season.Value, mediaInfo.Episode.Value, language);
+
+                if (seriesResult == null)
                 {
-                    _logger.LogInformation("Searching by series name and episode to provide alternatives.");
-                    var seriesResult = await _apiService.SearchBySeriesAsync(baseTitle, tvInfo.Value.Season, tvInfo.Value.Episode, language);
-                    
-                    if (seriesResult == null)
+                    apiError = true;
+                }
+                else
+                {
+                    var seriesMatches = SubtitleMatcher.FindBestMatches(seriesResult, fileName, 50, videoFps);
+                    _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from series search for {FileName}", seriesMatches.Count, seriesResult.Data?.Count ?? 0, fileName);
+                    AddUniqueMatches(selectedSubtitles, seriesMatches);
+
+                    if (seriesResult.Data == null || !seriesResult.Data.Any())
                     {
-                        apiError = true;
-                    }
-                    else
-                    {
-                        var seriesMatches = SubtitleMatcher.FindBestMatches(seriesResult, fileName, 50, videoFps);
-                        var existingIds = new HashSet<string>(selectedSubtitles.Select(s => s.Attributes.SubtitleId));
-                        
-                        foreach (var match in seriesMatches)
+                        string episodeQuery = $"{searchTitle} S{mediaInfo.Season.Value:D2}E{mediaInfo.Episode.Value:D2}";
+                        _logger.LogInformation("No series results returned; retrying search by episode query: {Query}", episodeQuery);
+                        var fallbackResult = await _apiService.SearchByNameAsync(episodeQuery, language);
+
+                        if (fallbackResult == null)
                         {
-                            if (!existingIds.Contains(match.Attributes.SubtitleId))
-                            {
-                                selectedSubtitles.Add(match);
-                            }
+                            apiError = true;
+                        }
+                        else
+                        {
+                            var fallbackMatches = SubtitleMatcher.FindBestMatches(fallbackResult, fileName, 50, videoFps);
+                            _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from episode fallback search for {FileName}", fallbackMatches.Count, fallbackResult.Data?.Count ?? 0, fileName);
+                            AddUniqueMatches(selectedSubtitles, fallbackMatches);
                         }
                     }
                 }
             }
-
-            if (!apiError)
+            else
             {
-                _logger.LogInformation("Searching by filename to provide alternatives.");
-                var nameResult = await _apiService.SearchByNameAsync(fileName, language);
-                
+                _logger.LogInformation("Searching by clean title to provide alternatives.");
+                var nameResult = await _apiService.SearchByNameAsync(searchTitle, language, mediaInfo.Year);
+
                 if (nameResult == null)
                 {
                     apiError = true;
@@ -128,13 +137,23 @@ public class SubtitleDownloaderService
                 else
                 {
                     var nameMatches = SubtitleMatcher.FindBestMatches(nameResult, fileName, 50, videoFps);
-                    var existingIds = new HashSet<string>(selectedSubtitles.Select(s => s.Attributes.SubtitleId));
-                    
-                    foreach (var match in nameMatches)
+                    _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from name search for {FileName}", nameMatches.Count, nameResult.Data?.Count ?? 0, fileName);
+                    AddUniqueMatches(selectedSubtitles, nameMatches);
+
+                    if (mediaInfo.Year.HasValue && (nameResult.Data == null || !nameResult.Data.Any()))
                     {
-                        if (!existingIds.Contains(match.Attributes.SubtitleId))
+                        _logger.LogInformation("No results with year {Year}; retrying search without year for {Title}", mediaInfo.Year.Value, searchTitle);
+                        var fallbackResult = await _apiService.SearchByNameAsync(searchTitle, language);
+
+                        if (fallbackResult == null)
                         {
-                            selectedSubtitles.Add(match);
+                            apiError = true;
+                        }
+                        else
+                        {
+                            var fallbackMatches = SubtitleMatcher.FindBestMatches(fallbackResult, fileName, 50, videoFps);
+                            _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from name fallback search for {FileName}", fallbackMatches.Count, fallbackResult.Data?.Count ?? 0, fileName);
+                            AddUniqueMatches(selectedSubtitles, fallbackMatches);
                         }
                     }
                 }
@@ -143,17 +162,27 @@ public class SubtitleDownloaderService
 
         // Keep hash matches at the top, followed by other matches (including local) sorted by score
         var hashMatches = selectedSubtitles.Where(s => s.Attributes.MoviehashMatch).ToList();
-        var otherMatches = selectedSubtitles.Where(s => !s.Attributes.MoviehashMatch)
-            .OrderByDescending(s => s.Attributes.ReleaseMatchScore)
-            .ThenByDescending(s => s.Attributes.DownloadCount)
-            .ThenByDescending(s => s.Attributes.Ratings)
-            .ToList();
+        var otherMatches = SubtitleMatcher.SortByRank(
+            selectedSubtitles.Where(s => !s.Attributes.MoviehashMatch)
+        ).ToList();
 
         var finalList = new List<SubtitleData>();
         finalList.AddRange(hashMatches);
         finalList.AddRange(otherMatches);
 
         return (finalList, apiError);
+    }
+
+    private static void AddUniqueMatches(List<SubtitleData> target, IEnumerable<SubtitleData> candidates)
+    {
+        var existingIds = new HashSet<string>(target.Select(s => s.Attributes.SubtitleId));
+        foreach (var match in candidates)
+        {
+            if (existingIds.Add(match.Attributes.SubtitleId))
+            {
+                target.Add(match);
+            }
+        }
     }
 
     public async Task<bool> DownloadSubtitlesAsync(string filePath, string language, List<SubtitleData> subtitlesToDownload)
@@ -300,7 +329,7 @@ public class SubtitleDownloaderService
         string videoFileName = Path.GetFileName(videoFilePath);
         string cleanOriginal = videoFileName.ToLowerInvariant();
         string baseTitle = SubtitleMatcher.ExtractBaseTitle(cleanOriginal);
-        string cleanBaseTitle = System.Text.RegularExpressions.Regex.Replace(baseTitle, @"[^a-z0-9]", "");
+        string cleanBaseTitle = System.Text.RegularExpressions.Regex.Replace(baseTitle, @"[^\p{L}\p{N}]", "");
 
         if (string.IsNullOrEmpty(cleanBaseTitle))
             return localSubs;
@@ -323,7 +352,7 @@ public class SubtitleDownloaderService
                     }
                 }
 
-                string cleanSrtName = System.Text.RegularExpressions.Regex.Replace(srtName, @"[^a-z0-9]", "");
+                string cleanSrtName = System.Text.RegularExpressions.Regex.Replace(srtName, @"[^\p{L}\p{N}]", "");
                 
                 if (cleanSrtName.Contains(cleanBaseTitle))
                 {

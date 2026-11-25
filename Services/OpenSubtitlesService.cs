@@ -43,27 +43,29 @@ public class OpenSubtitlesService
         request.AddQueryParameter("moviehash", hash);
         request.AddQueryParameter("languages", language);
 
-        var response = await _client.ExecuteAsync<SearchResponse>(request);
-        if (response.IsSuccessful)
-            return response.Data;
-
-        _logger.LogWarning("Search by hash failed: {Error}", response.ErrorMessage ?? response.Content);
-        return null;
+        return await ExecuteSearchAsync(request, "hash");
     }
 
-    public async Task<SearchResponse?> SearchByNameAsync(string query, string language)
+    public async Task<SearchResponse?> SearchByNameAsync(string query, string language, int? year = null)
     {
-        _logger.LogInformation("Searching subtitles by name: {Query}", query);
+        if (year.HasValue)
+        {
+            _logger.LogInformation("Searching subtitles by name: {Query} ({Year})", query, year.Value);
+        }
+        else
+        {
+            _logger.LogInformation("Searching subtitles by name: {Query}", query);
+        }
+
         var request = new RestRequest("subtitles");
         request.AddQueryParameter("query", query);
         request.AddQueryParameter("languages", language);
+        if (year.HasValue)
+        {
+            request.AddQueryParameter("year", year.Value.ToString());
+        }
 
-        var response = await _client.ExecuteAsync<SearchResponse>(request);
-        if (response.IsSuccessful)
-            return response.Data;
-
-        _logger.LogWarning("Search by name failed: {Error}", response.ErrorMessage ?? response.Content);
-        return null;
+        return await ExecuteSearchAsync(request, "name");
     }
 
     public async Task<SearchResponse?> SearchBySeriesAsync(string seriesName, int seasonNumber, int episodeNumber, string language)
@@ -75,11 +77,31 @@ public class OpenSubtitlesService
         request.AddQueryParameter("episode_number", episodeNumber.ToString());
         request.AddQueryParameter("languages", language);
 
+        return await ExecuteSearchAsync(request, "series");
+    }
+
+    private async Task<SearchResponse?> ExecuteSearchAsync(RestRequest request, string searchType)
+    {
         var response = await _client.ExecuteAsync<SearchResponse>(request);
         if (response.IsSuccessful)
+        {
+            int totalCount = response.Data?.TotalCount ?? 0;
+            int returnedCount = response.Data?.Data?.Count ?? 0;
+            _logger.LogInformation(
+                "Search by {SearchType} succeeded ({StatusCode}, TotalCount={TotalCount}, Returned={Returned}). Response: {ResponseContent}",
+                searchType,
+                response.StatusCode,
+                totalCount,
+                returnedCount,
+                response.Content ?? "<empty>");
             return response.Data;
+        }
 
-        _logger.LogWarning("Search by series failed: {Error}", response.ErrorMessage ?? response.Content);
+        _logger.LogWarning(
+            "Search by {SearchType} failed ({StatusCode}): {Error}",
+            searchType,
+            response.StatusCode,
+            response.ErrorMessage ?? response.Content);
         return null;
     }
 
