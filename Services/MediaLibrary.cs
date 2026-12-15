@@ -12,7 +12,15 @@ namespace OpenSubtitlesDownloader.Services;
 /// </summary>
 public static class MediaLibrary
 {
-    public static readonly string[] VideoExtensions = { ".mp4", ".mkv", ".avi", ".mov", ".wmv" };
+    // Same list as SeriesFileOrganizer's VideoExtensions: every video it organizes must also get subtitles here.
+    public static readonly string[] VideoExtensions =
+    {
+        ".3g2", ".3gp", ".amv", ".asf", ".avi", ".divx", ".drc", ".f4v", ".flv",
+        ".gifv", ".m2ts", ".m2v", ".m4p", ".m4v", ".mkv", ".mov", ".mp2", ".mp4",
+        ".mpe", ".mpeg", ".mpg", ".mpv", ".mts", ".mxf", ".nsv", ".nut", ".ogm",
+        ".ogv", ".qt", ".rm", ".rmvb", ".roq", ".svi", ".ts", ".vob", ".webm",
+        ".wmv", ".wtv", ".xvid", ".yuv"
+    };
 
     // Plex local extras folder names (https://support.plex.tv/articles/local-files-for-trailers-and-extras/) and common variants
     private static readonly HashSet<string> ExtrasFolders = new(StringComparer.OrdinalIgnoreCase)
