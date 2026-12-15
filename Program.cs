@@ -97,12 +97,9 @@ public class Program
 
             if (Directory.Exists(path))
             {
-                var extensions = new[] { ".mp4", ".mkv", ".avi", ".mov", ".wmv" };
-                var files = Directory.GetFiles(path, "*.*", SearchOption.AllDirectories)
-                    .Where(f => extensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
-                    .ToList();
+                var files = MediaLibrary.FindVideos(path, out int skippedExtras);
 
-                logger.LogInformation("Found {Count} video files in directory {Path}", files.Count, path);
+                logger.LogInformation("Found {Count} video files in directory {Path} ({Skipped} extras skipped)", files.Count, path, skippedExtras);
 
                 foreach (var file in files)
                 {

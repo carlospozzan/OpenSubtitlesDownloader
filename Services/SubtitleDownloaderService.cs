@@ -94,37 +94,9 @@ public class SubtitleDownloaderService
 
             if (mediaInfo.Season.HasValue && mediaInfo.Episode.HasValue)
             {
-                _logger.LogInformation("Searching by series name and episode to provide alternatives.");
-                var seriesResult = await _apiService.SearchBySeriesAsync(searchTitle, mediaInfo.Season.Value, mediaInfo.Episode.Value, language);
-
-                if (seriesResult == null)
-                {
-                    apiError = true;
-                }
-                else
-                {
-                    var seriesMatches = SubtitleMatcher.FindBestMatches(seriesResult, referenceName, 50, videoFps, mediaInfo);
-                    _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from series search for {FileName}", seriesMatches.Count, seriesResult.Data?.Count ?? 0, referenceName);
-                    AddUniqueMatches(selectedSubtitles, seriesMatches);
-
-                    if (seriesResult.Data == null || !seriesResult.Data.Any())
-                    {
-                        string episodeQuery = $"{searchTitle} S{mediaInfo.Season.Value:D2}E{mediaInfo.Episode.Value:D2}";
-                        _logger.LogInformation("No series results returned; retrying search by episode query: {Query}", episodeQuery);
-                        var fallbackResult = await _apiService.SearchByNameAsync(episodeQuery, language);
-
-                        if (fallbackResult == null)
-                        {
-                            apiError = true;
-                        }
-                        else
-                        {
-                            var fallbackMatches = SubtitleMatcher.FindBestMatches(fallbackResult, referenceName, 50, videoFps, mediaInfo);
-                            _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from episode fallback search for {FileName}", fallbackMatches.Count, fallbackResult.Data?.Count ?? 0, referenceName);
-                            AddUniqueMatches(selectedSubtitles, fallbackMatches);
-                        }
-                    }
-                }
+                var (episodeMatches, episodeApiError) = await SearchEpisodeAsync(context, searchTitle, language, videoFps);
+                apiError |= episodeApiError;
+                AddUniqueMatches(selectedSubtitles, episodeMatches);
             }
             else
             {
@@ -145,6 +117,148 @@ public class SubtitleDownloaderService
         finalList.AddRange(otherMatches);
 
         return (finalList, apiError);
+    }
+
+    /// <summary>
+    /// Episode search: by series + season/episode numbers, then by an "Title SxxEyy" query.
+    /// When the file name has an episode title, results whose OpenSubtitles title is clearly different are treated as a
+    /// numbering mismatch (e.g. DVD vs aired order, merged double episodes) and a search by episode title is tried instead.
+    /// </summary>
+    private async Task<(List<SubtitleData> Matches, bool ApiError)> SearchEpisodeAsync(MediaContext context, string searchTitle, string language, double videoFps)
+    {
+        var mediaInfo = context.Info;
+        int season = mediaInfo.Season!.Value;
+        int episode = mediaInfo.Episode!.Value;
+        string episodeTitle = mediaInfo.EpisodeTitle ?? string.Empty;
+
+        _logger.LogInformation("Searching by series name and episode to provide alternatives.");
+        var seriesResult = await _apiService.SearchBySeriesAsync(searchTitle, season, episode, language);
+        if (seriesResult == null)
+        {
+            return (new List<SubtitleData>(), true);
+        }
+
+        var matches = SubtitleMatcher.FindBestMatches(seriesResult, context.ReferenceName, 50, videoFps, mediaInfo);
+        _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from series search for {FileName}", matches.Count, seriesResult.Data?.Count ?? 0, context.ReferenceName);
+
+        if (seriesResult.Data == null || !seriesResult.Data.Any())
+        {
+            string episodeQuery = $"{searchTitle} S{season:D2}E{episode:D2}";
+            _logger.LogInformation("No series results returned; retrying search by episode query: {Query}", episodeQuery);
+            var fallbackResult = await _apiService.SearchByNameAsync(episodeQuery, language);
+            if (fallbackResult == null)
+            {
+                return (new List<SubtitleData>(), true);
+            }
+
+            matches = SubtitleMatcher.FindBestMatches(fallbackResult, context.ReferenceName, 50, videoFps, mediaInfo);
+            _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from episode fallback search for {FileName}", matches.Count, fallbackResult.Data?.Count ?? 0, context.ReferenceName);
+        }
+
+        if (string.IsNullOrEmpty(episodeTitle))
+        {
+            return (matches, false);
+        }
+
+        var comparisons = matches.Select(m => SubtitleMatcher.CompareEpisodeTitle(m, episodeTitle)).ToList();
+        bool anyConfirmed = comparisons.Contains(EpisodeTitleComparison.Match);
+        bool anyMismatch = comparisons.Contains(EpisodeTitleComparison.Mismatch);
+
+        if (anyConfirmed)
+        {
+            // Keep confirmed and unknown results, drop the ones that belong to another episode
+            return (matches.Where((m, i) => comparisons[i] != EpisodeTitleComparison.Mismatch).ToList(), false);
+        }
+
+        if (matches.Any() && !anyMismatch)
+        {
+            return (matches, false);
+        }
+
+        if (anyMismatch)
+        {
+            var otherTitles = matches.Select(m => m.Attributes.FeatureDetails?.Title).Where(t => !string.IsNullOrEmpty(t)).Distinct().Take(3);
+            _logger.LogWarning(
+                "Episode title mismatch for {FileName}: file says '{EpisodeTitle}', OpenSubtitles S{Season:D2}E{Episode:D2} is '{OtherTitles}'. Searching by episode title.",
+                context.ReferenceName, episodeTitle, season, episode, string.Join("', '", otherTitles));
+        }
+
+        // List the whole season and pick the episode by title (OpenSubtitles may number it differently)
+        const int maxPages = 3;
+        for (int page = 1; page <= maxPages; page++)
+        {
+            var seasonResult = await _apiService.SearchBySeasonAsync(searchTitle, season, language, page);
+            if (seasonResult == null)
+            {
+                return (matches, true);
+            }
+
+            var titleMatches = SubtitleMatcher.FindBestMatches(seasonResult, context.ReferenceName, 50, videoFps, mediaInfo, episodeMode: EpisodeMatchMode.ByTitle);
+            _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles by episode title in season search (page {Page}) for {FileName}", titleMatches.Count, seasonResult.Data?.Count ?? 0, page, context.ReferenceName);
+
+            if (titleMatches.Any())
+            {
+                var found = titleMatches.First().Attributes.FeatureDetails;
+                _logger.LogInformation("Episode '{EpisodeTitle}' is S{Season:D2}E{Episode:D2} on OpenSubtitles", episodeTitle, found?.SeasonNumber ?? season, found?.EpisodeNumber ?? 0);
+                return (titleMatches, false);
+            }
+
+            if (page >= seasonResult.TotalPages)
+            {
+                break;
+            }
+        }
+
+        // Nothing found by title: the file's episode title may simply be translated, so keep the number-based results
+        if (matches.Any())
+        {
+            _logger.LogWarning("No results by episode title for {FileName}; keeping results matched by season/episode number", context.ReferenceName);
+        }
+
+        return (matches, false);
+    }
+
+    /// <summary>
+    /// Resolves the movie through the /features endpoint (title, original title or any alternative title, plus year)
+    /// and searches subtitles by its IMDb id. Returns an empty response when no feature matches.
+    /// </summary>
+    private async Task<SearchResponse?> SearchByFeatureLookupAsync(MediaTitleInfo mediaInfo, string searchTitle, string language)
+    {
+        var features = await _apiService.SearchFeaturesAsync(searchTitle, "movie");
+        if (features == null)
+        {
+            return null;
+        }
+
+        var wanted = new[] { searchTitle, mediaInfo.AltTitle }
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Select(t => SubtitleMatcher.NormalizeAlphanumeric(t!))
+            .ToHashSet();
+
+        var best = features
+            .Where(f => f.Attributes.ImdbId > 0)
+            .Select(f => new
+            {
+                Feature = f,
+                TitleMatch = new[] { f.Attributes.Title, f.Attributes.OriginalTitle }
+                    .Concat(f.Attributes.TitleAka ?? new List<string>())
+                    .Where(t => !string.IsNullOrWhiteSpace(t))
+                    .Any(t => wanted.Contains(SubtitleMatcher.NormalizeAlphanumeric(t))),
+                YearDiff = mediaInfo.Year.HasValue && f.Attributes.Year > 0 ? Math.Abs(f.Attributes.Year - mediaInfo.Year.Value) : (int?)null
+            })
+            .Where(x => x.TitleMatch && (x.YearDiff == null || x.YearDiff <= 1))
+            .OrderBy(x => x.YearDiff ?? 99)
+            .FirstOrDefault();
+
+        if (best == null)
+        {
+            _logger.LogInformation("No feature matched '{Title}' ({Year})", searchTitle, mediaInfo.Year?.ToString() ?? "any");
+            return new SearchResponse();
+        }
+
+        _logger.LogInformation("Feature lookup resolved '{Title}' to '{FeatureTitle}' ({Year}), IMDb tt{ImdbId:D7}",
+            searchTitle, best.Feature.Attributes.OriginalTitle, best.Feature.Attributes.Year, best.Feature.Attributes.ImdbId);
+        return await _apiService.SearchByImdbIdAsync(best.Feature.Attributes.ImdbId, language);
     }
 
     private sealed record MediaContext(MediaTitleInfo Info, string ReferenceName, int? ImdbId);
@@ -212,6 +326,9 @@ public class SubtitleDownloaderService
             attempts.Add(("movie title + year", () => _apiService.SearchByNameAsync(searchTitle, language, mediaInfo.Year, "movie"), true));
         }
 
+        // The /subtitles query misses titles with numbers ("Blade Runner 2049") and translated titles;
+        // /features resolves them to an IMDb id that can be searched directly.
+        attempts.Add(("feature lookup", () => SearchByFeatureLookupAsync(mediaInfo, searchTitle, language), false));
         attempts.Add(("movie title", () => _apiService.SearchByNameAsync(searchTitle, language, null, "movie"), true));
         attempts.Add(("title (any type)", () => _apiService.SearchByNameAsync(searchTitle, language), true));
 

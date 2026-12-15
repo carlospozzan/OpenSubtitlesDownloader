@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
 using System.Threading.Tasks;
@@ -6,6 +7,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using OpenSubtitlesDownloader.Models;
 using RestSharp;
+using RestSharp.Serializers.Json;
 
 namespace OpenSubtitlesDownloader.Services;
 
@@ -14,6 +16,10 @@ public class OpenSubtitlesService
     private readonly RestClient _client;
     private readonly IConfiguration _config;
     private readonly ILogger<OpenSubtitlesService> _logger;
+
+    /// <summary>Set when the API reports that the daily download quota is used up; further download requests are skipped.</summary>
+    public bool DownloadQuotaExceeded { get; private set; }
+
     public OpenSubtitlesService(IConfiguration config, ILogger<OpenSubtitlesService> logger)
     {
         _config = config;
@@ -23,7 +29,7 @@ public class OpenSubtitlesService
         {
             UserAgent = _config["OpenSubtitles:UserAgent"] ?? "OpenSubtitlesDownloader v1.0"
         };
-        _client = new RestClient(options);
+        _client = new RestClient(options, configureSerialization: s => s.UseSystemTextJson(TolerantJson.CreateOptions()));
         
         var apiKey = _config["OpenSubtitles:ApiKey"];
         if (!string.IsNullOrEmpty(apiKey))
@@ -54,7 +60,7 @@ public class OpenSubtitlesService
         // The API redirects requests whose parameters are not alphabetically ordered or not lowercase.
         var request = new RestRequest("subtitles");
         request.AddQueryParameter("languages", language.ToLowerInvariant());
-        request.AddQueryParameter("query", query.ToLowerInvariant());
+        AddQuery(request, "query", query);
         if (!string.IsNullOrEmpty(type))
         {
             request.AddQueryParameter("type", type);
@@ -65,6 +71,46 @@ public class OpenSubtitlesService
         }
 
         return await ExecuteSearchAsync(request, "name");
+    }
+
+    /// <summary>
+    /// Adds a free-text query parameter the way the API expects it (lowercase, spaces as '+'),
+    /// otherwise every request is answered with a redirect first.
+    /// </summary>
+    private static void AddQuery(RestRequest request, string name, string value)
+    {
+        string encoded = Uri.EscapeDataString(value.Trim().ToLowerInvariant()).Replace("%20", "+");
+        request.AddQueryParameter(name, encoded, encode: false);
+    }
+
+    /// <summary>
+    /// Looks up features (movies/shows) by name. The /features endpoint resolves titles that /subtitles?query= misses,
+    /// such as titles containing numbers ("Blade Runner 2049") or alternative/translated titles.
+    /// </summary>
+    public async Task<List<FeatureData>?> SearchFeaturesAsync(string query, string? type = null, int? year = null)
+    {
+        _logger.LogInformation("Searching features: {Query} (Year: {Year}, Type: {Type})", query, year?.ToString() ?? "any", type ?? "any");
+
+        var request = new RestRequest("features");
+        AddQuery(request, "query", query);
+        if (!string.IsNullOrEmpty(type))
+        {
+            request.AddQueryParameter("type", type);
+        }
+        if (year.HasValue)
+        {
+            request.AddQueryParameter("year", year.Value.ToString());
+        }
+
+        var response = await _client.ExecuteAsync<FeatureSearchResponse>(request);
+        if (response.IsSuccessful && response.Data != null)
+        {
+            _logger.LogInformation("Feature search returned {Count} results", response.Data.Data.Count);
+            return response.Data.Data;
+        }
+
+        _logger.LogWarning("Feature search failed ({StatusCode}): {Error}", response.StatusCode, response.ErrorMessage ?? response.Content);
+        return null;
     }
 
     public async Task<SearchResponse?> SearchByImdbIdAsync(int imdbId, string language)
@@ -83,10 +129,26 @@ public class OpenSubtitlesService
         var request = new RestRequest("subtitles");
         request.AddQueryParameter("episode_number", episodeNumber.ToString());
         request.AddQueryParameter("languages", language.ToLowerInvariant());
-        request.AddQueryParameter("query", seriesName.ToLowerInvariant());
+        AddQuery(request, "query", seriesName);
         request.AddQueryParameter("season_number", seasonNumber.ToString());
 
         return await ExecuteSearchAsync(request, "series");
+    }
+
+    /// <summary>All subtitles of one season of a series (paged), used to find an episode by its title.</summary>
+    public async Task<SearchResponse?> SearchBySeasonAsync(string seriesName, int seasonNumber, string language, int page = 1)
+    {
+        _logger.LogInformation("Searching subtitles by season: {SeriesName}, Season: {SeasonNumber}, Page: {Page}", seriesName, seasonNumber, page);
+        var request = new RestRequest("subtitles");
+        request.AddQueryParameter("languages", language.ToLowerInvariant());
+        if (page > 1)
+        {
+            request.AddQueryParameter("page", page.ToString());
+        }
+        AddQuery(request, "query", seriesName);
+        request.AddQueryParameter("season_number", seasonNumber.ToString());
+
+        return await ExecuteSearchAsync(request, "season");
     }
 
     private async Task<SearchResponse?> ExecuteSearchAsync(RestRequest request, string searchType)
@@ -107,15 +169,22 @@ public class OpenSubtitlesService
         }
 
         _logger.LogWarning(
-            "Search by {SearchType} failed ({StatusCode}): {Error}",
+            "Search by {SearchType} failed ({StatusCode}): {Error}. Response: {ResponseContent}",
             searchType,
             response.StatusCode,
-            response.ErrorMessage ?? response.Content);
+            response.ErrorMessage ?? "<no error message>",
+            response.Content ?? "<empty>");
         return null;
     }
 
     public async Task<string?> GetDownloadLinkAsync(int fileId)
     {
+        if (DownloadQuotaExceeded)
+        {
+            _logger.LogWarning("Skipping download of fileId {FileId}: daily download quota already exceeded", fileId);
+            return null;
+        }
+
         var request = new RestRequest("download", Method.Post);
         request.AddJsonBody(new DownloadRequest { FileId = fileId });
 
@@ -126,6 +195,14 @@ public class OpenSubtitlesService
         }
 
         _logger.LogError("Failed to get download link for fileId {FileId}: {Error}", fileId, response.ErrorMessage ?? response.Content);
+
+        // 406 = quota reached; the body says e.g. "remaining":-1 and when the quota resets
+        if ((int)response.StatusCode == 406 || (response.Content?.Contains("\"remaining\":-1") ?? false) || (response.Content?.Contains("\"remaining\":0,") ?? false))
+        {
+            DownloadQuotaExceeded = true;
+            _logger.LogError("Daily download quota exceeded; no more downloads will be attempted in this run");
+        }
+
         return null;
     }
     

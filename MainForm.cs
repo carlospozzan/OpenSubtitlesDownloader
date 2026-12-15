@@ -16,7 +16,6 @@ namespace OpenSubtitlesDownloader;
 
 public partial class MainForm : Form
 {
-    private static readonly string[] VideoExtensions = { ".mp4", ".mkv", ".avi", ".mov", ".wmv" };
     private static readonly string[] Languages = { "pt-BR", "pt-PT", "en", "es", "fr", "it", "de" };
 
     private static class Theme
@@ -803,12 +802,10 @@ public partial class MainForm : Form
         }
 
         List<string> files;
+        int skippedExtras;
         try
         {
-            files = Directory.GetFiles(path, "*.*", SearchOption.AllDirectories)
-                .Where(f => VideoExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
-                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            files = MediaLibrary.FindVideos(path, out skippedExtras);
         }
         catch (Exception ex)
         {
@@ -838,6 +835,11 @@ public partial class MainForm : Form
         }
 
         await RunSearchBatchAsync(AllItems.ToList(), force: false);
+
+        if (skippedExtras > 0)
+        {
+            lblStatus.Text += $" {skippedExtras} extra(s) ignorado(s) (Featurettes, Deleted Scenes, Trailers…).";
+        }
     }
 
     /// <summary>

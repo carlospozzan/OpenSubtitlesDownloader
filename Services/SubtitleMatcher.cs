@@ -7,7 +7,24 @@ using OpenSubtitlesDownloader.Models;
 
 namespace OpenSubtitlesDownloader.Services;
 
-public record MediaTitleInfo(string Title, int? Year, int? Season, int? Episode);
+/// <param name="EpisodeTitle">Episode title written after SxxEyy in the file name, when present (e.g. "The Chair Model").</param>
+/// <param name="AltTitle">Alternative title given in square brackets (e.g. "Spirited Away [A Viagem de Chihiro]").</param>
+public record MediaTitleInfo(string Title, int? Year, int? Season, int? Episode, string? EpisodeTitle = null, string? AltTitle = null);
+
+public enum EpisodeTitleComparison
+{
+    Unknown,
+    Match,
+    Mismatch
+}
+
+public enum EpisodeMatchMode
+{
+    /// <summary>Accept results with the same season/episode numbers.</summary>
+    ByNumber,
+    /// <summary>Accept results whose episode title matches, whatever their numbers (for releases numbered differently from OpenSubtitles).</summary>
+    ByTitle
+}
 
 public static class SubtitleMatcher
 {
@@ -101,6 +118,25 @@ public static class SubtitleMatcher
         "proper", "repack", "extended", "unrated", "remastered", "yify", "yts", "eztv", "rarbg"
     };
 
+    // Trailing "(US)", "(UK)"... after a show name: kept for the API query but ignored when comparing titles
+    private static readonly Regex CountrySuffixRegex = new(@"\s*\((?:[A-Z]{2})\)\s*$", RegexOptions.Compiled);
+
+    // Multi-episode continuation after SxxEyy: "-E02", "E02", "-03"
+    private static readonly Regex MultiEpisodeContinuationRegex = new(@"^(?:[\s.\-_]*e?[0-9]{1,2}(?![0-9a-z]))+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex GenericEpisodeTitleRegex = new(@"^(?:episode|ep|capitulo|capítulo|episodio|episódio)\s*#?\s*[0-9.\s]*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly HashSet<string> TitleStopWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "the", "a", "an", "and", "of", "part", "pt", "o", "a", "os", "as", "de", "do", "da", "e"
+    };
+
+    private static readonly HashSet<string> NonTitleTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "proper", "repack", "real", "rerip", "internal", "extended", "unrated", "remastered", "uncut", "directors", "cut",
+        "dubbed", "subbed", "multi", "dual", "audio", "complete", "final", "read", "nfo", "ws", "fs", "limited"
+    };
+
     private static readonly HashSet<string> NonGroupTokens = new(StringComparer.OrdinalIgnoreCase)
     {
         "2160p", "1080p", "1080i", "720p", "480p", "4k", "uhd",
@@ -120,13 +156,15 @@ public static class SubtitleMatcher
         int count = 50,
         double videoFps = 0,
         MediaTitleInfo? mediaInfoOverride = null,
-        bool requireTitleMatch = true)
+        bool requireTitleMatch = true,
+        EpisodeMatchMode episodeMode = EpisodeMatchMode.ByNumber)
     {
         if (searchResponse == null || searchResponse.Data == null || !searchResponse.Data.Any())
             return new List<SubtitleData>();
 
         var mediaInfo = mediaInfoOverride ?? ParseMediaInfo(originalFilename);
-        string cleanBaseTitle = NormalizeAlphanumeric(mediaInfo.Title);
+        string cleanBaseTitle = NormalizeTitleForMatch(mediaInfo.Title);
+        string cleanAltTitle = NormalizeTitleForMatch(mediaInfo.AltTitle ?? string.Empty);
         var videoProfile = ParseReleaseProfile(originalFilename, mediaInfo.Title);
         bool isEpisode = mediaInfo.Season.HasValue && mediaInfo.Episode.HasValue;
 
@@ -134,12 +172,17 @@ public static class SubtitleMatcher
 
         foreach (var sub in searchResponse.Data)
         {
-            if (requireTitleMatch && !MatchesTitle(sub, cleanBaseTitle))
+            if (requireTitleMatch && !MatchesTitle(sub, cleanBaseTitle) && !(cleanAltTitle.Length > 0 && MatchesTitle(sub, cleanAltTitle)))
                 continue;
 
-            if (isEpisode && !MatchesTvEpisode(sub, mediaInfo.Season!.Value, mediaInfo.Episode!.Value))
+            if (isEpisode)
             {
-                continue;
+                bool accepted = episodeMode == EpisodeMatchMode.ByTitle
+                    ? CompareEpisodeTitle(sub, mediaInfo.EpisodeTitle) == EpisodeTitleComparison.Match
+                    : MatchesTvEpisode(sub, mediaInfo.Season!.Value, mediaInfo.Episode!.Value);
+
+                if (!accepted)
+                    continue;
             }
 
             // A movie file should never get subtitles for a TV episode that happens to share words with its title
@@ -197,7 +240,8 @@ public static class SubtitleMatcher
         var featureTitles = new[]
         {
             sub.Attributes.FeatureDetails?.Title,
-            sub.Attributes.FeatureDetails?.MovieName
+            sub.Attributes.FeatureDetails?.MovieName,
+            sub.Attributes.FeatureDetails?.ParentTitle
         };
 
         foreach (var featureTitle in featureTitles)
@@ -205,7 +249,7 @@ public static class SubtitleMatcher
             if (string.IsNullOrWhiteSpace(featureTitle))
                 continue;
 
-            string cleanFeature = NormalizeAlphanumeric(featureTitle);
+            string cleanFeature = NormalizeTitleForMatch(featureTitle);
             if (cleanFeature.Length >= 5 && cleanBaseTitle.Contains(cleanFeature, StringComparison.Ordinal))
             {
                 return true;
@@ -303,6 +347,14 @@ public static class SubtitleMatcher
             {
                 score -= 25;
             }
+        }
+
+        // Episode title confirmation (catches releases numbered differently from OpenSubtitles)
+        if (videoInfo.Season.HasValue)
+        {
+            var titleComparison = CompareEpisodeTitle(sub, videoInfo.EpisodeTitle);
+            if (titleComparison == EpisodeTitleComparison.Match) score += 20;
+            else if (titleComparison == EpisodeTitleComparison.Mismatch) score -= 40;
         }
 
         // Movie year confirmation
@@ -493,6 +545,7 @@ public static class SubtitleMatcher
 
         int? season = null;
         int? episode = null;
+        string? episodeTitle = null;
 
         var tvMatch = SeasonEpisodeRegex.Match(candidate);
         if (tvMatch.Success &&
@@ -501,6 +554,7 @@ public static class SubtitleMatcher
         {
             season = s;
             episode = e;
+            episodeTitle = ExtractEpisodeTitle(candidate.Substring(tvMatch.Index + tvMatch.Length));
             candidate = candidate.Substring(0, tvMatch.Index);
         }
         else
@@ -513,6 +567,7 @@ public static class SubtitleMatcher
             {
                 season = sx;
                 episode = ex;
+                episodeTitle = ExtractEpisodeTitle(candidate.Substring(altTvMatch.Index + altTvMatch.Length));
                 candidate = candidate.Substring(0, altTvMatch.Index);
             }
         }
@@ -532,7 +587,88 @@ public static class SubtitleMatcher
             candidate = candidate.Substring(0, tagMatch.Index);
         }
 
-        return new MediaTitleInfo(CleanTitle(candidate), year, season, episode);
+        // "Spirited.Away.[A.Viagem.de.Chihiro]" -> title "Spirited Away", alternative title "A Viagem de Chihiro"
+        string? altTitle = null;
+        var bracketMatch = Regex.Match(candidate, @"\[([^\[\]]+)\]");
+        if (bracketMatch.Success && bracketMatch.Index > 0)
+        {
+            altTitle = CleanTitle(bracketMatch.Groups[1].Value);
+            candidate = candidate.Remove(bracketMatch.Index, bracketMatch.Length);
+        }
+
+        return new MediaTitleInfo(CleanTitle(candidate), year, season, episode, episodeTitle, string.IsNullOrWhiteSpace(altTitle) ? null : altTitle);
+    }
+
+    /// <summary>Extracts the episode title from the text that follows SxxEyy, dropping multi-episode parts and release tags.</summary>
+    private static string? ExtractEpisodeTitle(string rest)
+    {
+        rest = MultiEpisodeContinuationRegex.Replace(rest, string.Empty);
+
+        var tagMatch = ReleaseTagCutoffRegex.Match(rest);
+        if (tagMatch.Success)
+        {
+            rest = rest.Substring(0, tagMatch.Index);
+        }
+
+        int bracket = rest.IndexOfAny(new[] { '(', '[' });
+        if (bracket >= 0)
+        {
+            rest = rest.Substring(0, bracket);
+        }
+
+        string cleaned = CleanTitle(rest);
+        var words = cleaned.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Where(w => !NonTitleTokens.Contains(w) && !NonGroupTokens.Contains(w))
+            .ToList();
+
+        string result = string.Join(' ', words);
+        return NormalizeAlphanumeric(result).Length >= 3 ? result : null;
+    }
+
+    /// <summary>
+    /// Compares the episode title from the file name with the episode title OpenSubtitles has for a result.
+    /// </summary>
+    public static EpisodeTitleComparison CompareEpisodeTitle(SubtitleData sub, string? episodeTitle)
+    {
+        string? featureTitle = sub.Attributes.FeatureDetails?.Title;
+        if (string.IsNullOrWhiteSpace(episodeTitle) || string.IsNullOrWhiteSpace(featureTitle) ||
+            GenericEpisodeTitleRegex.IsMatch(featureTitle.Trim()))
+        {
+            return EpisodeTitleComparison.Unknown;
+        }
+
+        string a = NormalizeAlphanumeric(episodeTitle);
+        string b = NormalizeAlphanumeric(featureTitle);
+        if (a.Length < 3 || b.Length < 3)
+            return EpisodeTitleComparison.Unknown;
+
+        if (a == b || (Math.Min(a.Length, b.Length) >= 4 && (a.Contains(b, StringComparison.Ordinal) || b.Contains(a, StringComparison.Ordinal))))
+            return EpisodeTitleComparison.Match;
+
+        var tokensA = TitleTokens(episodeTitle);
+        var tokensB = TitleTokens(featureTitle);
+        if (tokensA.Count > 0 && tokensB.Count > 0)
+        {
+            double overlap = tokensA.Intersect(tokensB).Count() / (double)Math.Min(tokensA.Count, tokensB.Count);
+            if (overlap >= 0.6)
+                return EpisodeTitleComparison.Match;
+        }
+
+        return EpisodeTitleComparison.Mismatch;
+    }
+
+    private static HashSet<string> TitleTokens(string text)
+    {
+        return Regex.Split(text, @"[^\p{L}\p{N}]+")
+            .Select(NormalizeAlphanumeric)
+            .Where(t => t.Length > 0 && !TitleStopWords.Contains(t))
+            .ToHashSet();
+    }
+
+    /// <summary>Normalizes a title for comparison, ignoring a trailing country marker such as "(US)".</summary>
+    private static string NormalizeTitleForMatch(string title)
+    {
+        return NormalizeAlphanumeric(CountrySuffixRegex.Replace(title ?? string.Empty, string.Empty));
     }
 
     private static (int Year, int CutIndex)? FindReleaseYear(string text, int maxValidYear)
@@ -571,14 +707,68 @@ public static class SubtitleMatcher
         if (string.IsNullOrWhiteSpace(raw))
             return string.Empty;
 
-        string cleaned = raw.Replace('_', ' ').Trim(' ', '.', '-', '(', '[', ')', ']');
+        string cleaned = raw.Replace('_', ' ');
         if (!cleaned.Contains(' ') && cleaned.Contains('.'))
         {
             cleaned = cleaned.Replace('.', ' ');
         }
 
-        cleaned = Regex.Replace(cleaned, @"\s+", " ").Trim(' ', '.', '-', '(', '[', ')', ']');
+        cleaned = BalanceBrackets(cleaned);
+        cleaned = Regex.Replace(cleaned, @"\s+", " ").Trim(' ', '.', '-', ',');
+
+        // A title fully wrapped in brackets, e.g. "(Something)"
+        if (cleaned.Length > 2 && ((cleaned[0] == '(' && cleaned[^1] == ')') || (cleaned[0] == '[' && cleaned[^1] == ']')))
+        {
+            cleaned = cleaned.Substring(1, cleaned.Length - 2).Trim();
+        }
+
         return cleaned;
+    }
+
+    /// <summary>
+    /// Drops unmatched closing brackets and cuts the text at an unmatched opening bracket,
+    /// so "The Office (US)" stays intact while "Soudain [All of a Sudden" becomes "Soudain".
+    /// </summary>
+    private static string BalanceBrackets(string text)
+    {
+        var builder = new StringBuilder(text.Length);
+        var open = new Stack<int>();
+
+        foreach (char c in text)
+        {
+            if (c is '(' or '[')
+            {
+                open.Push(builder.Length);
+                builder.Append(c);
+            }
+            else if (c is ')' or ']')
+            {
+                if (open.Count > 0)
+                {
+                    open.Pop();
+                    builder.Append(c);
+                }
+            }
+            else
+            {
+                builder.Append(c);
+            }
+        }
+
+        if (open.Count > 0)
+        {
+            int cut = open.Min();
+            if (cut > 0)
+            {
+                builder.Length = cut;
+            }
+            else
+            {
+                builder.Remove(0, 1);
+            }
+        }
+
+        return builder.ToString();
     }
 
     public static string ExtractBaseTitle(string filename)

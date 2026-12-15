@@ -155,3 +155,42 @@ public class DownloadResponse
     [JsonPropertyName("file_name")]
     public string FileName { get; set; } = string.Empty;
 }
+
+public class FeatureSearchResponse
+{
+    [JsonPropertyName("data")]
+    public List<FeatureData> Data { get; set; } = new();
+}
+
+public class FeatureData
+{
+    [JsonPropertyName("id")]
+    public string Id { get; set; } = string.Empty;
+
+    [JsonPropertyName("type")]
+    public string Type { get; set; } = string.Empty;
+
+    [JsonPropertyName("attributes")]
+    public FeatureAttributes Attributes { get; set; } = new();
+}
+
+public class FeatureAttributes
+{
+    [JsonPropertyName("title")]
+    public string Title { get; set; } = string.Empty;
+
+    [JsonPropertyName("original_title")]
+    public string OriginalTitle { get; set; } = string.Empty;
+
+    [JsonPropertyName("title_aka")]
+    public List<string> TitleAka { get; set; } = new();
+
+    [JsonPropertyName("year")]
+    public int Year { get; set; }
+
+    [JsonPropertyName("imdb_id")]
+    public int ImdbId { get; set; }
+
+    [JsonPropertyName("feature_type")]
+    public string FeatureType { get; set; } = string.Empty;
+}
