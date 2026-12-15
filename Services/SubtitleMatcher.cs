@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 using OpenSubtitlesDownloader.Models;
 
@@ -20,6 +21,15 @@ public static class SubtitleMatcher
 
     private static readonly Regex AltSeasonEpisodeRegex = new(
         @"(?:\b|[\.\-_(\[])([0-9]{1,2})x([0-9]{1,2})(?:\b|[\.\-_)\]])",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ImdbIdRegex = new(
+        @"(?<![a-z0-9])tt([0-9]{7,8})(?![0-9])",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    // "{imdb-tt1375666}", "[imdbid-tt1375666]", "(tt1375666)" or a bare "tt1375666"
+    private static readonly Regex ImdbTagRegex = new(
+        @"[\{\[\(]?\s*(?:imdb(?:id)?\s*[-=:]?\s*)?(?<![a-z0-9])tt[0-9]{7,8}(?![0-9])\s*[\}\]\)]?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex BracketedYearRegex = new(
@@ -102,24 +112,38 @@ public static class SubtitleMatcher
         "amzn", "nf", "dsnp", "hmax", "atvp", "hulu", "eng", "pt", "pt-br", "br", "sub", "subs"
     };
 
-    public static List<SubtitleData> FindBestMatches(SearchResponse? searchResponse, string originalFilename, int count = 50, double videoFps = 0)
+    /// <param name="mediaInfoOverride">Media info to use instead of parsing <paramref name="originalFilename"/> (e.g. when it came from the parent folder).</param>
+    /// <param name="requireTitleMatch">False when the search was already precise (e.g. by IMDb id), so the title does not have to appear in the result.</param>
+    public static List<SubtitleData> FindBestMatches(
+        SearchResponse? searchResponse,
+        string originalFilename,
+        int count = 50,
+        double videoFps = 0,
+        MediaTitleInfo? mediaInfoOverride = null,
+        bool requireTitleMatch = true)
     {
         if (searchResponse == null || searchResponse.Data == null || !searchResponse.Data.Any())
             return new List<SubtitleData>();
 
-        var mediaInfo = ParseMediaInfo(originalFilename);
+        var mediaInfo = mediaInfoOverride ?? ParseMediaInfo(originalFilename);
         string cleanBaseTitle = NormalizeAlphanumeric(mediaInfo.Title);
         var videoProfile = ParseReleaseProfile(originalFilename, mediaInfo.Title);
+        bool isEpisode = mediaInfo.Season.HasValue && mediaInfo.Episode.HasValue;
 
         var scoredData = new List<SubtitleData>();
 
         foreach (var sub in searchResponse.Data)
         {
-            if (!MatchesTitle(sub, cleanBaseTitle))
+            if (requireTitleMatch && !MatchesTitle(sub, cleanBaseTitle))
                 continue;
 
-            if (mediaInfo.Season.HasValue && mediaInfo.Episode.HasValue &&
-                !MatchesTvEpisode(sub, mediaInfo.Season.Value, mediaInfo.Episode.Value))
+            if (isEpisode && !MatchesTvEpisode(sub, mediaInfo.Season!.Value, mediaInfo.Episode!.Value))
+            {
+                continue;
+            }
+
+            // A movie file should never get subtitles for a TV episode that happens to share words with its title
+            if (!isEpisode && string.Equals(sub.Attributes.FeatureDetails?.FeatureType, "Episode", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -162,6 +186,27 @@ public static class SubtitleMatcher
         {
             if (!string.IsNullOrWhiteSpace(candidate) &&
                 NormalizeAlphanumeric(candidate).Contains(cleanBaseTitle, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        // The file name may carry extra words after the title (e.g. "Avengers Endgame Directors Cut"),
+        // so also accept when the official feature title is fully contained in the file title.
+        // Short titles are excluded to avoid matching "It" or "Up" inside unrelated names.
+        var featureTitles = new[]
+        {
+            sub.Attributes.FeatureDetails?.Title,
+            sub.Attributes.FeatureDetails?.MovieName
+        };
+
+        foreach (var featureTitle in featureTitles)
+        {
+            if (string.IsNullOrWhiteSpace(featureTitle))
+                continue;
+
+            string cleanFeature = NormalizeAlphanumeric(featureTitle);
+            if (cleanFeature.Length >= 5 && cleanBaseTitle.Contains(cleanFeature, StringComparison.Ordinal))
             {
                 return true;
             }
@@ -378,9 +423,42 @@ public static class SubtitleMatcher
         return token.Any(char.IsLetter) && !SeasonEpisodeRegex.IsMatch(token);
     }
 
-    private static string NormalizeAlphanumeric(string text)
+    /// <summary>
+    /// Lowercases, removes accents ("Amélie" == "Amelie"), treats "&amp;" as "and" and drops every non-alphanumeric character.
+    /// </summary>
+    public static string NormalizeAlphanumeric(string text)
     {
-        return Regex.Replace(text.ToLowerInvariant(), @"[^\p{L}\p{N}]", string.Empty);
+        if (string.IsNullOrEmpty(text))
+            return string.Empty;
+
+        string decomposed = text.ToLowerInvariant().Replace("&", " and ").Normalize(NormalizationForm.FormD);
+        var builder = new StringBuilder(decomposed.Length);
+        foreach (char c in decomposed)
+        {
+            if (char.IsLetterOrDigit(c))
+            {
+                builder.Append(c);
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>
+    /// Extracts an IMDb id (e.g. "tt1375666" or "{imdb-tt1375666}" as written by Radarr/Plex) from a file or folder name.
+    /// </summary>
+    public static int? ExtractImdbId(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return null;
+
+        var match = ImdbIdRegex.Match(text);
+        if (match.Success && int.TryParse(match.Groups[1].Value, out int id) && id > 0)
+        {
+            return id;
+        }
+
+        return null;
     }
 
     public static (int Season, int Episode)? ParseTvShowInfo(string filename)
@@ -411,6 +489,7 @@ public static class SubtitleMatcher
             return new MediaTitleInfo(string.Empty, null, null, null);
 
         string candidate = MediaExtensionRegex.Replace(filename.Trim(), string.Empty);
+        candidate = ImdbTagRegex.Replace(candidate, " ").Trim();
 
         int? season = null;
         int? episode = null;

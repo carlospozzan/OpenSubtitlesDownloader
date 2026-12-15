@@ -85,10 +85,11 @@ public class SubtitleDownloaderService
 
         if (!apiError)
         {
-            string fileName = Path.GetFileName(filePath);
-            var mediaInfo = SubtitleMatcher.ParseMediaInfo(fileName);
+            var context = ResolveMediaContext(filePath);
+            var mediaInfo = context.Info;
+            string referenceName = context.ReferenceName;
             string searchTitle = string.IsNullOrWhiteSpace(mediaInfo.Title)
-                ? Path.GetFileNameWithoutExtension(fileName)
+                ? Path.GetFileNameWithoutExtension(filePath)
                 : mediaInfo.Title;
 
             if (mediaInfo.Season.HasValue && mediaInfo.Episode.HasValue)
@@ -102,8 +103,8 @@ public class SubtitleDownloaderService
                 }
                 else
                 {
-                    var seriesMatches = SubtitleMatcher.FindBestMatches(seriesResult, fileName, 50, videoFps);
-                    _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from series search for {FileName}", seriesMatches.Count, seriesResult.Data?.Count ?? 0, fileName);
+                    var seriesMatches = SubtitleMatcher.FindBestMatches(seriesResult, referenceName, 50, videoFps, mediaInfo);
+                    _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from series search for {FileName}", seriesMatches.Count, seriesResult.Data?.Count ?? 0, referenceName);
                     AddUniqueMatches(selectedSubtitles, seriesMatches);
 
                     if (seriesResult.Data == null || !seriesResult.Data.Any())
@@ -118,8 +119,8 @@ public class SubtitleDownloaderService
                         }
                         else
                         {
-                            var fallbackMatches = SubtitleMatcher.FindBestMatches(fallbackResult, fileName, 50, videoFps);
-                            _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from episode fallback search for {FileName}", fallbackMatches.Count, fallbackResult.Data?.Count ?? 0, fileName);
+                            var fallbackMatches = SubtitleMatcher.FindBestMatches(fallbackResult, referenceName, 50, videoFps, mediaInfo);
+                            _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from episode fallback search for {FileName}", fallbackMatches.Count, fallbackResult.Data?.Count ?? 0, referenceName);
                             AddUniqueMatches(selectedSubtitles, fallbackMatches);
                         }
                     }
@@ -127,36 +128,9 @@ public class SubtitleDownloaderService
             }
             else
             {
-                _logger.LogInformation("Searching by clean title to provide alternatives.");
-                var nameResult = await _apiService.SearchByNameAsync(searchTitle, language, mediaInfo.Year);
-
-                if (nameResult == null)
-                {
-                    apiError = true;
-                }
-                else
-                {
-                    var nameMatches = SubtitleMatcher.FindBestMatches(nameResult, fileName, 50, videoFps);
-                    _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from name search for {FileName}", nameMatches.Count, nameResult.Data?.Count ?? 0, fileName);
-                    AddUniqueMatches(selectedSubtitles, nameMatches);
-
-                    if (mediaInfo.Year.HasValue && (nameResult.Data == null || !nameResult.Data.Any()))
-                    {
-                        _logger.LogInformation("No results with year {Year}; retrying search without year for {Title}", mediaInfo.Year.Value, searchTitle);
-                        var fallbackResult = await _apiService.SearchByNameAsync(searchTitle, language);
-
-                        if (fallbackResult == null)
-                        {
-                            apiError = true;
-                        }
-                        else
-                        {
-                            var fallbackMatches = SubtitleMatcher.FindBestMatches(fallbackResult, fileName, 50, videoFps);
-                            _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from name fallback search for {FileName}", fallbackMatches.Count, fallbackResult.Data?.Count ?? 0, fileName);
-                            AddUniqueMatches(selectedSubtitles, fallbackMatches);
-                        }
-                    }
-                }
+                var (movieMatches, movieApiError) = await SearchMovieAsync(context, searchTitle, language, videoFps);
+                apiError |= movieApiError;
+                AddUniqueMatches(selectedSubtitles, movieMatches);
             }
         }
 
@@ -171,6 +145,94 @@ public class SubtitleDownloaderService
         finalList.AddRange(otherMatches);
 
         return (finalList, apiError);
+    }
+
+    private sealed record MediaContext(MediaTitleInfo Info, string ReferenceName, int? ImdbId);
+
+    /// <summary>
+    /// Works out what the video is. Episodes always use the file name. For movies, the parent folder is used
+    /// when the file name has no year but the folder does and both names agree on the title
+    /// (e.g. "Inception (2010)/Inception.mkv" or "Inception.2010.1080p.BluRay-GRP/grp-inception-1080p.mkv").
+    /// </summary>
+    private MediaContext ResolveMediaContext(string filePath)
+    {
+        string fileName = Path.GetFileName(filePath);
+        string folderName = Path.GetFileName(Path.GetDirectoryName(filePath) ?? string.Empty);
+        var fileInfo = SubtitleMatcher.ParseMediaInfo(fileName);
+
+        bool isEpisode = fileInfo.Season.HasValue && fileInfo.Episode.HasValue;
+        if (isEpisode)
+        {
+            return new MediaContext(fileInfo, fileName, null);
+        }
+
+        int? imdbId = SubtitleMatcher.ExtractImdbId(fileName) ?? SubtitleMatcher.ExtractImdbId(folderName);
+
+        if (!fileInfo.Year.HasValue && !string.IsNullOrWhiteSpace(folderName))
+        {
+            var folderInfo = SubtitleMatcher.ParseMediaInfo(folderName);
+            string cleanFileTitle = SubtitleMatcher.NormalizeAlphanumeric(fileInfo.Title);
+            string cleanFolderTitle = SubtitleMatcher.NormalizeAlphanumeric(folderInfo.Title);
+
+            bool titlesAgree = cleanFolderTitle.Length > 0 &&
+                (cleanFileTitle.Length == 0 ||
+                 cleanFileTitle.Contains(cleanFolderTitle, StringComparison.Ordinal) ||
+                 cleanFolderTitle.Contains(cleanFileTitle, StringComparison.Ordinal));
+
+            if (folderInfo.Year.HasValue && !folderInfo.Season.HasValue && titlesAgree)
+            {
+                _logger.LogInformation("Using folder name for movie info: {Title} ({Year})", folderInfo.Title, folderInfo.Year);
+
+                // Keep release tags from the file when it has any; otherwise read them from the folder name.
+                string referenceName = SubtitleMatcher.ExtractReleaseTags(fileName).Any() ? fileName : folderName;
+                return new MediaContext(folderInfo, referenceName, imdbId);
+            }
+        }
+
+        return new MediaContext(fileInfo, fileName, imdbId);
+    }
+
+    /// <summary>
+    /// Runs progressively broader movie searches and stops at the first one that yields matching subtitles:
+    /// IMDb id → title + year (movies only) → title (movies only) → title (any type).
+    /// </summary>
+    private async Task<(List<SubtitleData> Matches, bool ApiError)> SearchMovieAsync(MediaContext context, string searchTitle, string language, double videoFps)
+    {
+        var mediaInfo = context.Info;
+        var attempts = new List<(string Label, Func<Task<SearchResponse?>> Search, bool RequireTitleMatch)>();
+
+        if (context.ImdbId.HasValue)
+        {
+            int imdbId = context.ImdbId.Value;
+            attempts.Add(("IMDb id", () => _apiService.SearchByImdbIdAsync(imdbId, language), false));
+        }
+
+        if (mediaInfo.Year.HasValue)
+        {
+            attempts.Add(("movie title + year", () => _apiService.SearchByNameAsync(searchTitle, language, mediaInfo.Year, "movie"), true));
+        }
+
+        attempts.Add(("movie title", () => _apiService.SearchByNameAsync(searchTitle, language, null, "movie"), true));
+        attempts.Add(("title (any type)", () => _apiService.SearchByNameAsync(searchTitle, language), true));
+
+        foreach (var attempt in attempts)
+        {
+            var result = await attempt.Search();
+            if (result == null)
+            {
+                return (new List<SubtitleData>(), true);
+            }
+
+            var matches = SubtitleMatcher.FindBestMatches(result, context.ReferenceName, 50, videoFps, mediaInfo, attempt.RequireTitleMatch);
+            _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from {Search} search for {FileName}", matches.Count, result.Data?.Count ?? 0, attempt.Label, context.ReferenceName);
+
+            if (matches.Any())
+            {
+                return (matches, false);
+            }
+        }
+
+        return (new List<SubtitleData>(), false);
     }
 
     private static void AddUniqueMatches(List<SubtitleData> target, IEnumerable<SubtitleData> candidates)
@@ -230,6 +292,40 @@ public class SubtitleDownloaderService
         return anyDownloaded;
     }
 
+    /// <summary>Path of the main subtitle file for a video: "&lt;video&gt;.&lt;lang&gt;.srt".</summary>
+    public static string GetSubtitlePath(string videoPath, string language) =>
+        Path.Combine(Path.GetDirectoryName(videoPath) ?? "", Path.GetFileNameWithoutExtension(videoPath) + $".{language}.srt");
+
+    /// <summary>Path of the marker written when no subtitle was found: "&lt;video&gt;.&lt;lang&gt;.nosub".</summary>
+    public static string GetNoSubMarkerPath(string videoPath, string language) =>
+        Path.Combine(Path.GetDirectoryName(videoPath) ?? "", Path.GetFileNameWithoutExtension(videoPath) + $".{language}.nosub");
+
+    public static bool HasNoSubMarker(string videoPath, string language) => File.Exists(GetNoSubMarkerPath(videoPath, language));
+
+    /// <summary>Records that no subtitle exists for this video and language, so later runs skip the API call.</summary>
+    public void MarkNoSubtitles(string videoPath, string language)
+    {
+        try
+        {
+            File.WriteAllText(GetNoSubMarkerPath(videoPath, language), "No subtitles found on " + DateTime.UtcNow.ToString("O"));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not write .nosub marker for {File}", Path.GetFileName(videoPath));
+        }
+    }
+
+    /// <summary>Removes the .nosub marker of a video for one language so it is searched again. Returns true if a marker was removed.</summary>
+    public bool ClearNoSubMarker(string videoPath, string language)
+    {
+        string marker = GetNoSubMarkerPath(videoPath, language);
+        if (!File.Exists(marker)) return false;
+
+        File.Delete(marker);
+        _logger.LogInformation("Deleted nosub marker file: {File}", marker);
+        return true;
+    }
+
     // Preserved for automatic CLI mode
     public async Task RunAsync(string filePath, string language)
     {
@@ -239,15 +335,13 @@ public class SubtitleDownloaderService
             return;
         }
 
-        string expectedSubtitlePath = Path.Combine(Path.GetDirectoryName(filePath) ?? "", Path.GetFileNameWithoutExtension(filePath) + $".{language}.srt");
-        if (File.Exists(expectedSubtitlePath))
+        if (File.Exists(GetSubtitlePath(filePath, language)))
         {
             _logger.LogInformation("Skipping: Subtitle already exists for {File}", Path.GetFileName(filePath));
             return;
         }
 
-        string noSubPath = Path.Combine(Path.GetDirectoryName(filePath) ?? "", Path.GetFileNameWithoutExtension(filePath) + $".{language}.nosub");
-        if (File.Exists(noSubPath))
+        if (HasNoSubMarker(filePath, language))
         {
             _logger.LogInformation("Skipping: Previously checked and no subtitle found for {File}", Path.GetFileName(filePath));
             return;
@@ -262,10 +356,10 @@ public class SubtitleDownloaderService
         else
         {
             _logger.LogWarning("No suitable subtitles found.");
-            
+
             if (!apiError)
             {
-                File.WriteAllText(noSubPath, "No subtitles found on " + DateTime.UtcNow.ToString("O"));
+                MarkNoSubtitles(filePath, language);
             }
         }
     }

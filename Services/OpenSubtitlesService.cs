@@ -40,26 +40,25 @@ public class OpenSubtitlesService
     {
         _logger.LogInformation("Searching subtitles by hash: {Hash}", hash);
         var request = new RestRequest("subtitles");
+        request.AddQueryParameter("languages", language.ToLowerInvariant());
         request.AddQueryParameter("moviehash", hash);
-        request.AddQueryParameter("languages", language);
 
         return await ExecuteSearchAsync(request, "hash");
     }
 
-    public async Task<SearchResponse?> SearchByNameAsync(string query, string language, int? year = null)
+    /// <param name="type">Optional feature type filter accepted by the API: "movie", "episode" or "all".</param>
+    public async Task<SearchResponse?> SearchByNameAsync(string query, string language, int? year = null, string? type = null)
     {
-        if (year.HasValue)
-        {
-            _logger.LogInformation("Searching subtitles by name: {Query} ({Year})", query, year.Value);
-        }
-        else
-        {
-            _logger.LogInformation("Searching subtitles by name: {Query}", query);
-        }
+        _logger.LogInformation("Searching subtitles by name: {Query} (Year: {Year}, Type: {Type})", query, year?.ToString() ?? "any", type ?? "any");
 
+        // The API redirects requests whose parameters are not alphabetically ordered or not lowercase.
         var request = new RestRequest("subtitles");
-        request.AddQueryParameter("query", query);
-        request.AddQueryParameter("languages", language);
+        request.AddQueryParameter("languages", language.ToLowerInvariant());
+        request.AddQueryParameter("query", query.ToLowerInvariant());
+        if (!string.IsNullOrEmpty(type))
+        {
+            request.AddQueryParameter("type", type);
+        }
         if (year.HasValue)
         {
             request.AddQueryParameter("year", year.Value.ToString());
@@ -68,14 +67,24 @@ public class OpenSubtitlesService
         return await ExecuteSearchAsync(request, "name");
     }
 
+    public async Task<SearchResponse?> SearchByImdbIdAsync(int imdbId, string language)
+    {
+        _logger.LogInformation("Searching subtitles by IMDb id: tt{ImdbId:D7}", imdbId);
+        var request = new RestRequest("subtitles");
+        request.AddQueryParameter("imdb_id", imdbId.ToString());
+        request.AddQueryParameter("languages", language.ToLowerInvariant());
+
+        return await ExecuteSearchAsync(request, "imdb");
+    }
+
     public async Task<SearchResponse?> SearchBySeriesAsync(string seriesName, int seasonNumber, int episodeNumber, string language)
     {
         _logger.LogInformation("Searching subtitles by series: {SeriesName}, Season: {SeasonNumber}, Episode: {EpisodeNumber}", seriesName, seasonNumber, episodeNumber);
         var request = new RestRequest("subtitles");
-        request.AddQueryParameter("query", seriesName);
-        request.AddQueryParameter("season_number", seasonNumber.ToString());
         request.AddQueryParameter("episode_number", episodeNumber.ToString());
-        request.AddQueryParameter("languages", language);
+        request.AddQueryParameter("languages", language.ToLowerInvariant());
+        request.AddQueryParameter("query", seriesName.ToLowerInvariant());
+        request.AddQueryParameter("season_number", seasonNumber.ToString());
 
         return await ExecuteSearchAsync(request, "series");
     }
