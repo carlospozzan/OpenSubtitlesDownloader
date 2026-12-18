@@ -43,6 +43,14 @@ public class SubtitleData
 
     [JsonIgnore]
     public string? LocalFilePath { get; set; }
+
+    /// <summary>Where the result came from: "OpenSubtitles", "SubDL" or "Local".</summary>
+    [JsonIgnore]
+    public string Provider { get; set; } = "OpenSubtitles";
+
+    /// <summary>Direct download URL (a ZIP) of a SubDL result; null for OpenSubtitles and local results.</summary>
+    [JsonIgnore]
+    public string? DownloadUrl { get; set; }
 }
 
 public class SubtitleAttributes
@@ -193,4 +201,85 @@ public class FeatureAttributes
 
     [JsonPropertyName("feature_type")]
     public string FeatureType { get; set; } = string.Empty;
+}
+
+// ---- SubDL (https://api.subdl.com/api/v1/subtitles) ----
+
+public class SubDlSearchResponse
+{
+    [JsonPropertyName("status")]
+    public bool Status { get; set; }
+
+    [JsonPropertyName("error")]
+    public string Error { get; set; } = string.Empty;
+
+    [JsonPropertyName("results")]
+    public List<SubDlResult> Results { get; set; } = new();
+
+    [JsonPropertyName("subtitles")]
+    public List<SubDlSubtitle> Subtitles { get; set; } = new();
+}
+
+public class SubDlResult
+{
+    [JsonPropertyName("sd_id")]
+    public int SdId { get; set; }
+
+    [JsonPropertyName("type")]
+    public string Type { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("imdb_id")]
+    public string ImdbId { get; set; } = string.Empty;
+
+    [JsonPropertyName("year")]
+    public int Year { get; set; }
+}
+
+public class SubDlSubtitle
+{
+    [JsonPropertyName("release_name")]
+    public string ReleaseName { get; set; } = string.Empty;
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = string.Empty;
+
+    [JsonPropertyName("lang")]
+    public string Lang { get; set; } = string.Empty;
+
+    [JsonPropertyName("language")]
+    public string Language { get; set; } = string.Empty;
+
+    [JsonPropertyName("author")]
+    public string Author { get; set; } = string.Empty;
+
+    [JsonPropertyName("url")]
+    public string Url { get; set; } = string.Empty;
+
+    [JsonPropertyName("season")]
+    public int Season { get; set; }
+
+    [JsonPropertyName("episode")]
+    public int Episode { get; set; }
+
+    [JsonPropertyName("hi")]
+    public bool Hi { get; set; }
+
+    [JsonPropertyName("framerate")]
+    public float Framerate { get; set; }
+
+    [JsonPropertyName("fps")]
+    public float Fps { get; set; }
+
+    [JsonPropertyName("full_season")]
+    public bool FullSeason { get; set; }
+
+    [JsonPropertyName("comment")]
+    public string Comment { get; set; } = string.Empty;
+
+    /// <summary>Other release names the subtitle fits (sent with releases=1). Kept raw because its shape is not guaranteed.</summary>
+    [JsonPropertyName("releases")]
+    public System.Text.Json.JsonElement? Releases { get; set; }
 }

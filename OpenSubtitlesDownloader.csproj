@@ -25,6 +25,10 @@
     <None Update="appsettings.json">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>
+    <!-- Local secrets (API keys), not in git; overrides appsettings.json. Copied when present. -->
+    <None Update="OpenSubtitlesDownloader.json" Condition="Exists('OpenSubtitlesDownloader.json')">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
 
 </Project>

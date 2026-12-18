@@ -388,7 +388,7 @@ public partial class MainForm : Form
 
         grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "Select", HeaderText = "", Width = 36, Resizable = DataGridViewTriState.False });
         grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "RelScore", HeaderText = "Score", Width = 64, ReadOnly = true, DefaultCellStyle = right, ToolTipText = "Pontuação de compatibilidade com o vídeo" });
-        grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Match", HeaderText = "Origem", Width = 76, ReadOnly = true, ToolTipText = "HASH = sincronia exata com o arquivo de vídeo" });
+        grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Match", HeaderText = "Origem", Width = 104, ReadOnly = true, ToolTipText = "HASH = sincronia exata com o arquivo de vídeo · OpenSubtitles / SubDL = busca no site · LOCAL = pasta de legendas locais" });
         grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Lang", HeaderText = "Idioma", Width = 64, ReadOnly = true });
         grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "FileName", HeaderText = "Arquivo da legenda", ReadOnly = true, AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, FillWeight = 55, MinimumWidth = 160 });
         grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Release", HeaderText = "Release", ReadOnly = true, AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, FillWeight = 45, MinimumWidth = 120 });
@@ -614,7 +614,10 @@ public partial class MainForm : Form
                 var attrs = sub.Attributes;
                 var file = attrs.Files.First();
 
-                string origin = attrs.MoviehashMatch ? "HASH" : !string.IsNullOrEmpty(sub.LocalFilePath) ? "LOCAL" : "Busca";
+                string origin = attrs.MoviehashMatch ? "HASH"
+                    : !string.IsNullOrEmpty(sub.LocalFilePath) ? "LOCAL"
+                    : sub.Provider == SubDlService.ProviderName ? "SubDL"
+                    : "OpenSubtitles";
                 var flags = new List<string>();
                 if (attrs.MachineTranslated || attrs.AiTranslated) flags.Add("IA");
                 if (attrs.HearingImpaired) flags.Add("HI");
@@ -698,7 +701,7 @@ public partial class MainForm : Form
             FileStatus.Exists => $"Este vídeo já tem uma legenda ({Path.GetFileName(SubtitleDownloaderService.GetSubtitlePath(item.Path, lang))}).\nUse \"Buscar novamente\" no menu do botão direito para procurar outras.",
             FileStatus.Downloaded => "Legenda baixada com sucesso.",
             FileStatus.NoSubMarker => "Uma busca anterior não encontrou legendas (arquivo .nosub).\nClique duas vezes no vídeo ou use \"Limpar .nosub\" para tentar de novo.",
-            FileStatus.Error => "A API do OpenSubtitles retornou um erro.\nClique duas vezes no vídeo para tentar de novo.",
+            FileStatus.Error => "A API do OpenSubtitles ou do SubDL retornou um erro.\nClique duas vezes no vídeo para tentar de novo.",
             _ => "Nenhuma legenda encontrada para este vídeo."
         };
     }

@@ -35,6 +35,7 @@
   2. **Correspondência por Episódio/Temporada**: Reconhecimento e parsing automático de séries (ex: `S01E02`, `1x02`).
   3. **Correspondência por Nome e Release**: Análise de tags de qualidade (`1080p`, `720p`, `BluRay`, `WEBRip`, `x264`, `HEVC`, etc.) e framerate (FPS).
   4. **Fallback de Idioma**: Se configurado para Português (`pt-BR` / `pt-PT`) e nenhuma legenda for encontrada, busca automaticamente alternativas em Inglês (`en`).
+- 🌐 **Segundo provedor: SubDL**: Com uma chave do [SubDL](https://subdl.com) configurada, toda busca consulta também o SubDL, e os resultados entram no mesmo ranking que os do OpenSubtitles (a coluna "Origem" mostra de onde veio cada legenda). Ajuda quando o OpenSubtitles não tem a legenda ou quando a cota diária dele acaba.
 - 📂 **Suporte a Legendas Locais**: Capacidade de escanear um diretório local com legendas já baixadas e reaproveitá-las caso haja compatibilidade com o vídeo.
 - 🚫 **Prevenção de Buscas Redundantes**: Marcação inteligente com arquivo `.nosub` caso nenhuma legenda seja encontrada, evitando chamadas repetidas desnecessárias à API.
 - 📝 **Logging Robusto**: Integração com Serilog registrando informações e diagnósticos tanto no console quanto em arquivos de log (`logs/opensubtitles.log`).
@@ -61,6 +62,7 @@ Para encontrar a legenda ideal com máxima precisão de sincronia:
 - **Sistema Operacional**: Windows 10 (build 17763.0 ou superior) / Windows 11
 - **Runtime**: [.NET 8.0 Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (ou [.NET 8.0 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) para desenvolvimento e compilação)
 - **API Key do OpenSubtitles**: Uma conta registrada e uma API Key gerada no [OpenSubtitles.com API Consumers](https://www.opensubtitles.com/users/api_consumers).
+- **API Key do SubDL** (opcional): crie uma conta em [subdl.com](https://subdl.com) e gere a chave na área de API da sua conta. Sem ela, o app usa só o OpenSubtitles.
 
 ---
 
@@ -85,9 +87,14 @@ Abra o arquivo `appsettings.json` na raiz da aplicação e insira sua chave:
     "DefaultPath": "C:\\Videos",
     "LocalSubtitlesPath": "C:\\MinhasLegendas",
     "UserAgent": "OpenSubtitlesDownloader v1.0"
+  },
+  "SubDL": {
+    "ApiKey": "SUA_API_KEY_DO_SUBDL"
   }
 }
 ```
+
+Para não versionar as chaves, coloque-as no arquivo `OpenSubtitlesDownloader.json`, ao lado do executável: ele tem a mesma estrutura e sobrepõe o `appsettings.json`.
 
 ### 3. Compilar a Aplicação
 Execute via CLI do .NET:
@@ -157,7 +164,15 @@ OpenSubtitlesDownloader.exe -f <caminho_arquivo_ou_pasta> [-l <idioma>]
 | `Language` | `string` | Código de idioma padrão (ex: `pt-BR`, `en`, `es`, `fr`). |
 | `DefaultPath` | `string` | Caminho pré-carregado no campo de pasta da interface gráfica. |
 | `LocalSubtitlesPath` | `string` | (Opcional) Diretório local com legendas já existentes para busca local prioritária. |
-| `UserAgent` | `string` | Identificador da aplicação enviado nos headers da API do OpenSubtitles. |
+| `UserAgent` | `string` | Identificador da aplicação enviado nos headers da API do OpenSubtitles (e do SubDL). |
+| `SubDL:ApiKey` | `string` | (Opcional) Chave da API do SubDL. Vazia = SubDL desligado. |
+
+**Sobre o SubDL:**
+- O idioma é convertido para o código do SubDL (`pt-BR` → `BR_PT`, `pt`/`pt-PT` → `PT`, `en` → `EN`).
+- Episódios são buscados por nome + temporada + episódio; filmes, pelo ID do IMDb (quando há um `tt…` no nome do arquivo ou da pasta) ou por nome + ano. Pacotes de temporada inteira são ignorados.
+- O SubDL entrega um ZIP: o app extrai o `.srt` (para episódios, o do `SxxEyy` certo) e grava em UTF-8, com o mesmo nome `<video>.<idioma>.srt`.
+- Se o OpenSubtitles ou o SubDL der erro, o arquivo `.nosub` não é criado, para o vídeo ser buscado de novo na próxima execução.
+- Se o SubDL responder com limite de uso (HTTP 429), ele deixa de ser consultado até o fim da execução.
 
 ---
 
@@ -181,6 +196,7 @@ OpenSubtitlesDownloader/
 ├── Services/
 │   ├── HashCalculator.cs        # Cálculo do MovieHash proprietário do OpenSubtitles
 │   ├── OpenSubtitlesService.cs  # Cliente HTTP para a API REST do OpenSubtitles
+│   ├── SubDlService.cs          # Cliente da API do SubDL (busca, ZIP, conversão para UTF-8)
 │   ├── SubtitleDownloaderService.cs # Orquestrador de busca, fallback e download
 │   └── SubtitleMatcher.cs       # Algoritmo de scoring, regex de séries e matching por FPS/release
 ├── MainForm.cs                  # Interface Gráfica Windows Forms

@@ -12,12 +12,14 @@ namespace OpenSubtitlesDownloader.Services;
 public class SubtitleDownloaderService
 {
     private readonly OpenSubtitlesService _apiService;
+    private readonly SubDlService _subDl;
     private readonly ILogger<SubtitleDownloaderService> _logger;
     private readonly IConfiguration _config;
 
-    public SubtitleDownloaderService(OpenSubtitlesService apiService, ILogger<SubtitleDownloaderService> logger, IConfiguration config)
+    public SubtitleDownloaderService(OpenSubtitlesService apiService, SubDlService subDl, ILogger<SubtitleDownloaderService> logger, IConfiguration config)
     {
         _apiService = apiService;
+        _subDl = subDl;
         _logger = logger;
         _config = config;
     }
@@ -83,15 +85,15 @@ public class SubtitleDownloaderService
         var localMatches = SearchLocalSubtitles(filePath, language);
         selectedSubtitles.AddRange(localMatches);
 
+        var context = ResolveMediaContext(filePath);
+        var mediaInfo = context.Info;
+        string searchTitle = string.IsNullOrWhiteSpace(mediaInfo.Title)
+            ? Path.GetFileNameWithoutExtension(filePath)
+            : mediaInfo.Title;
+
+        // 3. OpenSubtitles search (skipped when the hash search already failed: the API is down or the key is bad)
         if (!apiError)
         {
-            var context = ResolveMediaContext(filePath);
-            var mediaInfo = context.Info;
-            string referenceName = context.ReferenceName;
-            string searchTitle = string.IsNullOrWhiteSpace(mediaInfo.Title)
-                ? Path.GetFileNameWithoutExtension(filePath)
-                : mediaInfo.Title;
-
             if (mediaInfo.Season.HasValue && mediaInfo.Episode.HasValue)
             {
                 var (episodeMatches, episodeApiError) = await SearchEpisodeAsync(context, searchTitle, language, videoFps);
@@ -104,6 +106,15 @@ public class SubtitleDownloaderService
                 apiError |= movieApiError;
                 AddUniqueMatches(selectedSubtitles, movieMatches);
             }
+        }
+
+        // 4. SubDL search, always (also when OpenSubtitles failed); results are ranked together with the others.
+        // An error here also counts as an API error, so no .nosub marker is written on a failed run.
+        if (_subDl.IsEnabled)
+        {
+            var (subDlMatches, subDlError) = await SearchSubDlAsync(context, searchTitle, language, videoFps);
+            apiError |= subDlError;
+            AddUniqueMatches(selectedSubtitles, subDlMatches);
         }
 
         // Keep hash matches at the top, followed by other matches (including local) sorted by score
@@ -352,6 +363,24 @@ public class SubtitleDownloaderService
         return (new List<SubtitleData>(), false);
     }
 
+    private async Task<(List<SubtitleData> Matches, bool ApiError)> SearchSubDlAsync(MediaContext context, string searchTitle, string language, double videoFps)
+    {
+        var mediaInfo = context.Info;
+        bool isEpisode = mediaInfo.Season.HasValue && mediaInfo.Episode.HasValue;
+        int? imdbId = isEpisode ? null : context.ImdbId;
+
+        var result = await _subDl.SearchAsync(searchTitle, language, mediaInfo.Year, imdbId, mediaInfo.Season, mediaInfo.Episode);
+        if (result == null)
+        {
+            return (new List<SubtitleData>(), true);
+        }
+
+        // A search by IMDb id is already precise, so the title does not have to appear in the result
+        var matches = SubtitleMatcher.FindBestMatches(result, context.ReferenceName, 50, videoFps, mediaInfo, requireTitleMatch: !imdbId.HasValue);
+        _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from SubDL search for {FileName}", matches.Count, result.Data?.Count ?? 0, context.ReferenceName);
+        return (matches, false);
+    }
+
     private static void AddUniqueMatches(List<SubtitleData> target, IEnumerable<SubtitleData> candidates)
     {
         var existingIds = new HashSet<string>(target.Select(s => s.Attributes.SubtitleId));
@@ -373,7 +402,7 @@ public class SubtitleDownloaderService
         {
             var sub = subtitlesToDownload[i];
             string seq = i == 0 ? "" : $".{i}";
-            string langCode = !string.IsNullOrWhiteSpace(sub.Attributes?.Language) ? sub.Attributes.Language : language;
+            string langCode = !string.IsNullOrWhiteSpace(sub.Attributes.Language) ? sub.Attributes.Language : language;
             string targetPath = Path.Combine(Path.GetDirectoryName(filePath) ?? "", Path.GetFileNameWithoutExtension(filePath) + $".{langCode}{seq}.srt");
 
             if (!string.IsNullOrEmpty(sub.LocalFilePath))
@@ -388,6 +417,16 @@ public class SubtitleDownloaderService
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Failed to copy local subtitle from {Source} to {Dest}", sub.LocalFilePath, targetPath);
+                }
+            }
+            else if (!string.IsNullOrEmpty(sub.DownloadUrl))
+            {
+                _logger.LogInformation("Downloading SubDL subtitle {Index}/{Total}: {SubtitleName}", i + 1, subtitlesToDownload.Count, sub.Attributes.Release);
+                var details = sub.Attributes.FeatureDetails;
+                if (await _subDl.DownloadAsync(sub.DownloadUrl, targetPath, details?.SeasonNumber, details?.EpisodeNumber))
+                {
+                    _logger.LogInformation("Successfully downloaded SubDL subtitle '{Release}' to '{LocalName}'", sub.Attributes.Release, Path.GetFileName(targetPath));
+                    anyDownloaded = true;
                 }
             }
             else if (sub.Attributes.Files.Any())
@@ -585,6 +624,7 @@ public class SubtitleDownloaderService
                     {
                         Id = "local_" + Path.GetFileNameWithoutExtension(srtFile),
                         Type = "subtitle",
+                        Provider = "Local",
                         LocalFilePath = srtFile,
                         Attributes = new SubtitleAttributes
                         {

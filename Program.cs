@@ -30,19 +30,22 @@ public class Program
         Log.Logger = new LoggerConfiguration()
             .MinimumLevel.Information()
             .WriteTo.Console()
-            .WriteTo.File("logs/opensubtitles.log", rollingInterval: RollingInterval.Day)
+            .WriteTo.File(Path.Combine(AppContext.BaseDirectory, "logs", "opensubtitles.log"), rollingInterval: RollingInterval.Day)
             .CreateLogger();
 
         try
         {
             ApplicationConfiguration.Initialize();
 
+            // Config and logs live next to the exe, whatever the working directory of the shortcut or caller.
             var host = Host.CreateDefaultBuilder(args)
+                .UseContentRoot(AppContext.BaseDirectory)
                 .UseSerilog()
                 .ConfigureAppConfiguration((context, config) =>
                 {
                     var exeName = System.Reflection.Assembly.GetExecutingAssembly().GetName().Name;
                     var configFileName = $"{exeName}.json";
+                    config.SetBasePath(AppContext.BaseDirectory);
                     config.AddJsonFile("appsettings.json", optional: true, reloadOnChange: true);
                     config.AddJsonFile(configFileName, optional: true, reloadOnChange: true);
                     config.AddCommandLine(args);
@@ -50,6 +53,7 @@ public class Program
                 .ConfigureServices((context, services) =>
                 {
                     services.AddTransient<OpenSubtitlesService>();
+                    services.AddTransient<SubDlService>();
                     services.AddTransient<SubtitleDownloaderService>();
                     services.AddTransient<MainForm>();
                 })
