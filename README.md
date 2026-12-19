@@ -33,9 +33,12 @@
 - 🎯 **Algoritmo Inteligente de Busca em Camadas**:
   1. **MovieHash Match**: Cálculo exato do hash do arquivo de vídeo para garantir 100% de sincronia quando disponível.
   2. **Correspondência por Episódio/Temporada**: Reconhecimento e parsing automático de séries (ex: `S01E02`, `1x02`).
-  3. **Correspondência por Nome e Release**: Análise de tags de qualidade (`1080p`, `720p`, `BluRay`, `WEBRip`, `x264`, `HEVC`, etc.) e framerate (FPS).
+  3. **Correspondência por Nome e Release**: Compara fonte (`BluRay`, `WEB`, `HDTV`, `DVD`), gravadora, framerate (FPS) e, com peso menor, resolução e codec (veja a [tabela de pontos](#-como-funciona-a-correspondência-matching)).
   4. **Fallback de Idioma**: Se configurado para Português (`pt-BR` / `pt-PT`) e nenhuma legenda for encontrada, busca automaticamente alternativas em Inglês (`en`).
 - 🌐 **Segundo provedor: SubDL**: Com uma chave do [SubDL](https://subdl.com) configurada, toda busca consulta também o SubDL, e os resultados entram no mesmo ranking que os do OpenSubtitles (a coluna "Origem" mostra de onde veio cada legenda). Ajuda quando o OpenSubtitles não tem a legenda ou quando a cota diária dele acaba.
+- 👂 **Preferência por legendas HI**: Escolha se legendas para deficientes auditivos (HI/SDH) devem ser evitadas, tratadas como as outras ou preferidas (opção "HI" na interface ou `HearingImpaired` na configuração).
+- 🔤 **Legendas em UTF-8**: As legendas baixadas são gravadas em UTF-8, com acentos corretos em qualquer player.
+- 🎞️ **Ignora extras**: Trailers, featurettes, cenas deletadas e samples (pastas e sufixos no padrão do Plex) não entram na busca.
 - 📂 **Suporte a Legendas Locais**: Capacidade de escanear um diretório local com legendas já baixadas e reaproveitá-las caso haja compatibilidade com o vídeo.
 - 🚫 **Prevenção de Buscas Redundantes**: Marcação inteligente com arquivo `.nosub` caso nenhuma legenda seja encontrada, evitando chamadas repetidas desnecessárias à API.
 - 📝 **Logging Robusto**: Integração com Serilog registrando informações e diagnósticos tanto no console quanto em arquivos de log (`logs/opensubtitles.log`).
@@ -48,12 +51,32 @@ Para encontrar a legenda ideal com máxima precisão de sincronia:
 
 1. **Hash do Vídeo**: Utiliza o algoritmo proprietário do OpenSubtitles (lendo os primeiros e últimos 64KB do arquivo binário).
 2. **Taxa de Quadros (FPS)**: Extrai dinamicamente a taxa de quadros (FPS) do contêiner de vídeo através da Shell do Windows (`Shell.Application`).
-3. **Pontuação por Tags de Release**: O `SubtitleMatcher` pontua palavras-chave do nome do arquivo (como `PSA`, `RARBG`, `YTS`, `1080p`, `DDP5.1`) ponderando similaridade.
+3. **Pontuação por Tags de Release**: O `SubtitleMatcher` compara o nome do vídeo com o release e os nomes de arquivo de cada legenda. A sincronia depende do corte e do FPS, não da resolução ou do codec, e os pesos seguem isso:
+
+   | Critério | Pontos |
+   | :--- | :--- |
+   | FPS igual (diferença < 0,01) / diferente (≥ 0,1) | +30 / −25 (entre os dois, 0: 23,976 e 24 não contam como iguais) |
+   | Mesma gravadora (release group; também procurada nos comentários) | +35 |
+   | Mesma fonte (BluRay, WEB, HDTV, DVD) | +25 |
+   | Fonte diferente: BluRay vs WEB / envolvendo HDTV ou DVD | −10 / −20 |
+   | Mesma resolução / mesmo codec | +5 / +5 |
+   | Cada tag extra igual (`amzn`, `nf`, `ddp`, `proper`…) | +5 |
+   | Serviços de streaming diferentes (ex.: AMZN vs NF) | −3 |
+   | Título do episódio confere / não confere | +20 / −40 |
+   | Ano do filme igual / diferente (> 1) | +15 / −30 |
+   | Só partes estrangeiras / tradução automática ou por IA | −50 / −25 |
+   | Legenda HI (deficientes auditivos), conforme a opção "HI" | −5 / 0 / +5 |
+   | Uploader confiável | +5 |
+   | Popularidade: `2 × log10(downloads)`, no máximo | +10 |
+
+   Uma legenda que cita várias fontes ou resoluções (ex.: "WEB-DL / BluRay", ou um arquivo por release) ganha o ponto se qualquer uma bater com a do vídeo. Os comentários da legenda não contam para fonte, resolução e codec, porque costumam dizer coisas como "não serve para WEB".
+   Se o nome do arquivo traz o título do episódio e o OpenSubtitles usa outra numeração (ordem do DVD vs ordem de exibição, episódios duplos), o app lista a temporada e escolhe o episódio pelo título.
 4. **Priorização**: Resultados são ordenados prioritariamente por:
-   - Match de Hash direto;
-   - Score de similaridade de release;
-   - Número de downloads;
-   - Avaliação dos usuários no OpenSubtitles.
+   - Match de Hash direto (sempre no topo);
+   - Score (as legendas locais começam com 100, mais 10 por tag de release em comum com o vídeo, por isso costumam ficar acima das do site);
+   - Em caso de empate: downloads recentes, downloads totais e, por fim, nota dos usuários.
+
+   Na interface, a melhor legenda já vem marcada quando há match de hash ou quando o score dela é positivo (e ela não tem só partes estrangeiras).
 
 ---
 
@@ -86,6 +109,7 @@ Abra o arquivo `appsettings.json` na raiz da aplicação e insira sua chave:
     "Language": "pt-BR",
     "DefaultPath": "C:\\Videos",
     "LocalSubtitlesPath": "C:\\MinhasLegendas",
+    "HearingImpaired": "Avoid",
     "UserAgent": "OpenSubtitlesDownloader v1.0"
   },
   "SubDL": {
@@ -118,17 +142,30 @@ Para abrir a interface gráfica, execute a aplicação sem argumentos:
 OpenSubtitlesDownloader.exe
 ```
 
-1. **Selecione a Pasta**: Informe o diretório contendo seus vídeos ou clique em **Browse...**.
-2. **Defina o Idioma**: Selecione o idioma padrão desejado (`pt-BR`, `en`, `es`, etc.).
-3. **Escanear**: Clique em **Scan Directory** para listar os vídeos (`.mp4`, `.mkv`, `.avi`, etc.).
-4. **Ver Legendas**: Clique em qualquer vídeo na lista à esquerda para carregar as melhores legendas encontradas à direita.
-5. **Download**: Marque as legendas desejadas e clique em **Download Selected**. As legendas serão salvas no mesmo diretório do arquivo de vídeo com o sufixo correspondente (ex: `video.pt-BR.srt`).
+1. **Selecione a Pasta**: Digite o caminho, clique em **Procurar…** ou arraste uma pasta para a janela.
+2. **Defina o Idioma**: Escolha em **Idioma** (`pt-BR`, `pt-PT`, `en`, `es`, `fr`, `it`, `de`). Trocar o idioma descarta os resultados anteriores.
+3. **Preferência HI**: Em **HI**, escolha **Evitar** (−5 pontos), **Indiferente** ou **Preferir** (+5 pontos) para legendas para deficientes auditivos. Vale para as próximas buscas.
+4. **Buscar**: Clique em **Buscar legendas** (ou Enter). O app lista os vídeos da pasta e subpastas e busca as legendas de cada um. Vídeos que já têm `<video>.<idioma>.srt` ou um marcador `.nosub` são pulados. Clique de novo para cancelar.
+5. **Ver Legendas**: Clique em um vídeo na lista à esquerda para ver as legendas encontradas à direita, com score, origem (HASH, OpenSubtitles, SubDL ou LOCAL), downloads, nota, FPS e avisos (IA, HI, Parcial).
+6. **Download**: Marque as legendas (ou use **Marcar todas** / **Desmarcar todas**) e clique em **Baixar selecionadas**. A primeira é salva ao lado do vídeo como `video.pt-BR.srt`, e as seguintes como `video.pt-BR.1.srt`, `video.pt-BR.2.srt`…
+
+Outros comandos:
+- **Limpar .nosub**: apaga os marcadores `.nosub` e busca esses vídeos de novo.
+- **Apagar legendas**: apaga todas as legendas `.srt` e marcadores `.nosub` da pasta e subpastas.
+- **Duplo clique** ou botão direito → **Buscar novamente**: refaz a busca de um vídeo. O menu também tem **Abrir pasta no Explorer**.
 
 ---
 
 ### Linha de Comando (CLI)
 
 Você pode rodar o OpenSubtitles Downloader em modo batch/headless fornecendo o parâmetro `-f` / `--file`.
+
+No modo CLI, para cada vídeo o app:
+- pula o vídeo se já existir `<video>.<idioma>.srt` ou `<video>.<idioma>.nosub`;
+- baixa as 5 melhores legendas (`video.pt-BR.srt`, `video.pt-BR.1.srt`, …);
+- grava um `.nosub` quando nada foi encontrado e não houve erro de API.
+
+A preferência HI vem de `HearingImpaired` na configuração.
 
 #### Sintaxe:
 ```bash
@@ -159,11 +196,12 @@ OpenSubtitlesDownloader.exe -f <caminho_arquivo_ou_pasta> [-l <idioma>]
 | Parâmetro | Tipo | Descrição |
 | :--- | :--- | :--- |
 | `ApiKey` | `string` | Sua chave de API de consumidor do OpenSubtitles.com. |
-| `Username` | `string` | (Opcional) Usuário para autenticação caso necessite de downloads VIP. |
-| `Password` | `string` | (Opcional) Senha da conta OpenSubtitles. |
+| `Username` | `string` | Reservado para login de conta VIP; ainda não é usado. |
+| `Password` | `string` | Reservado para login de conta VIP; ainda não é usado. |
 | `Language` | `string` | Código de idioma padrão (ex: `pt-BR`, `en`, `es`, `fr`). |
 | `DefaultPath` | `string` | Caminho pré-carregado no campo de pasta da interface gráfica. |
-| `LocalSubtitlesPath` | `string` | (Opcional) Diretório local com legendas já existentes para busca local prioritária. |
+| `LocalSubtitlesPath` | `string` | (Opcional) Diretório local com legendas `.srt` já existentes, varrido com subpastas. Vazio = pasta `LocalSubtitles` ao lado do executável, se existir. |
+| `HearingImpaired` | `string` | Como pontuar legendas para deficientes auditivos (HI/SDH): `Avoid` (padrão, −5), `Neutral` (0) ou `Prefer` (+5). Na interface gráfica, a opção "HI" muda isso para as próximas buscas. |
 | `UserAgent` | `string` | Identificador da aplicação enviado nos headers da API do OpenSubtitles (e do SubDL). |
 | `SubDL:ApiKey` | `string` | (Opcional) Chave da API do SubDL. Vazia = SubDL desligado. |
 
@@ -192,13 +230,15 @@ OpenSubtitlesDownloader.exe -f <caminho_arquivo_ou_pasta> [-l <idioma>]
 ```text
 OpenSubtitlesDownloader/
 ├── Models/
-│   └── ApiModels.cs             # Modelos de dados e DTOs da API v1 do OpenSubtitles
+│   ├── ApiModels.cs             # Modelos de dados e DTOs da API v1 do OpenSubtitles
+│   └── TolerantJsonConverters.cs # Aceita null em campos booleanos e numéricos da API
 ├── Services/
 │   ├── HashCalculator.cs        # Cálculo do MovieHash proprietário do OpenSubtitles
+│   ├── MediaLibrary.cs          # Lista os vídeos de uma pasta, ignorando extras e samples
 │   ├── OpenSubtitlesService.cs  # Cliente HTTP para a API REST do OpenSubtitles
 │   ├── SubDlService.cs          # Cliente da API do SubDL (busca, ZIP, conversão para UTF-8)
 │   ├── SubtitleDownloaderService.cs # Orquestrador de busca, fallback e download
-│   └── SubtitleMatcher.cs       # Algoritmo de scoring, regex de séries e matching por FPS/release
+│   └── SubtitleMatcher.cs       # Parsing do nome, filtro e pontuação (fonte, gravadora, FPS, HI…)
 ├── MainForm.cs                  # Interface Gráfica Windows Forms
 ├── Program.cs                   # Ponto de entrada, configuração do Host e suporte a CLI
 ├── appsettings.json             # Arquivo de configuração da aplicação
@@ -229,7 +269,7 @@ Contribuições são muito bem-vindas! Se você deseja colaborar com melhorias, 
 ### Ideias para Contribuição
 - [ ] Suporte a download de múltiplos idiomas simultaneamente via GUI
 - [ ] Suporte a login de usuário para contas VIP (aumentando o limite diário de downloads da API)
-- [ ] Conversão automática de codificação de caracteres (UTF-8, Windows-1252, etc.)
+- [ ] Salvar entre execuções as escolhas da interface (idioma, preferência HI)
 - [ ] Suporte a sincronização/deslocamento de tempo (time shift) nos arquivos `.srt`
 
 ---

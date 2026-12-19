@@ -22,7 +22,17 @@ public class SubtitleDownloaderService
         _subDl = subDl;
         _logger = logger;
         _config = config;
+        HearingImpairedPreference = ParseHearingImpairedPreference(config["OpenSubtitles:HearingImpaired"]);
     }
+
+    /// <summary>How hearing-impaired subtitles are scored; starts from <c>OpenSubtitles:HearingImpaired</c> and the GUI can change it.</summary>
+    public HearingImpairedPreference HearingImpairedPreference { get; set; }
+
+    /// <summary>"Avoid" (default), "Neutral" or "Prefer", case ignored.</summary>
+    public static HearingImpairedPreference ParseHearingImpairedPreference(string? value) =>
+        Enum.TryParse<HearingImpairedPreference>(value?.Trim(), ignoreCase: true, out var parsed) && Enum.IsDefined(parsed)
+            ? parsed
+            : HearingImpairedPreference.Avoid;
 
     public async Task<(List<SubtitleData> Subtitles, bool ApiError)> SearchSubtitlesAsync(string filePath, string language)
     {
@@ -149,7 +159,7 @@ public class SubtitleDownloaderService
             return (new List<SubtitleData>(), true);
         }
 
-        var matches = SubtitleMatcher.FindBestMatches(seriesResult, context.ReferenceName, 50, videoFps, mediaInfo);
+        var matches = SubtitleMatcher.FindBestMatches(seriesResult, context.ReferenceName, 50, videoFps, mediaInfo, hearingImpaired: HearingImpairedPreference);
         _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from series search for {FileName}", matches.Count, seriesResult.Data?.Count ?? 0, context.ReferenceName);
 
         if (seriesResult.Data == null || !seriesResult.Data.Any())
@@ -162,7 +172,7 @@ public class SubtitleDownloaderService
                 return (new List<SubtitleData>(), true);
             }
 
-            matches = SubtitleMatcher.FindBestMatches(fallbackResult, context.ReferenceName, 50, videoFps, mediaInfo);
+            matches = SubtitleMatcher.FindBestMatches(fallbackResult, context.ReferenceName, 50, videoFps, mediaInfo, hearingImpaired: HearingImpairedPreference);
             _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from episode fallback search for {FileName}", matches.Count, fallbackResult.Data?.Count ?? 0, context.ReferenceName);
         }
 
@@ -204,7 +214,7 @@ public class SubtitleDownloaderService
                 return (matches, true);
             }
 
-            var titleMatches = SubtitleMatcher.FindBestMatches(seasonResult, context.ReferenceName, 50, videoFps, mediaInfo, episodeMode: EpisodeMatchMode.ByTitle);
+            var titleMatches = SubtitleMatcher.FindBestMatches(seasonResult, context.ReferenceName, 50, videoFps, mediaInfo, episodeMode: EpisodeMatchMode.ByTitle, hearingImpaired: HearingImpairedPreference);
             _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles by episode title in season search (page {Page}) for {FileName}", titleMatches.Count, seasonResult.Data?.Count ?? 0, page, context.ReferenceName);
 
             if (titleMatches.Any())
@@ -351,7 +361,7 @@ public class SubtitleDownloaderService
                 return (new List<SubtitleData>(), true);
             }
 
-            var matches = SubtitleMatcher.FindBestMatches(result, context.ReferenceName, 50, videoFps, mediaInfo, attempt.RequireTitleMatch);
+            var matches = SubtitleMatcher.FindBestMatches(result, context.ReferenceName, 50, videoFps, mediaInfo, attempt.RequireTitleMatch, hearingImpaired: HearingImpairedPreference);
             _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from {Search} search for {FileName}", matches.Count, result.Data?.Count ?? 0, attempt.Label, context.ReferenceName);
 
             if (matches.Any())
@@ -376,7 +386,7 @@ public class SubtitleDownloaderService
         }
 
         // A search by IMDb id is already precise, so the title does not have to appear in the result
-        var matches = SubtitleMatcher.FindBestMatches(result, context.ReferenceName, 50, videoFps, mediaInfo, requireTitleMatch: !imdbId.HasValue);
+        var matches = SubtitleMatcher.FindBestMatches(result, context.ReferenceName, 50, videoFps, mediaInfo, requireTitleMatch: !imdbId.HasValue, hearingImpaired: HearingImpairedPreference);
         _logger.LogInformation("Matched {MatchedCount}/{RawCount} subtitles from SubDL search for {FileName}", matches.Count, result.Data?.Count ?? 0, context.ReferenceName);
         return (matches, false);
     }

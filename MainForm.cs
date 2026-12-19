@@ -86,6 +86,7 @@ public partial class MainForm : Form
     private Button btnClearNoSub = null!;
     private Button btnClearSubs = null!;
     private ComboBox cmbLanguage = null!;
+    private ComboBox cmbHearingImpaired = null!;
     private ListBox lstFiles = null!;
     private Label lblFilesHeader = null!;
     private Label lblSubtitlesHeader = null!;
@@ -121,6 +122,9 @@ public partial class MainForm : Form
         int langIndex = Array.FindIndex(Languages, l => l.Equals(configLanguage, StringComparison.OrdinalIgnoreCase));
         cmbLanguage.SelectedIndex = langIndex >= 0 ? langIndex : 0;
 
+        cmbHearingImpaired.SelectedIndex = (int)_downloader.HearingImpairedPreference;
+        cmbHearingImpaired.SelectedIndexChanged += CmbHearingImpaired_SelectedIndexChanged;
+
         UpdateSubtitlesPane();
         UpdateSummary();
     }
@@ -146,7 +150,7 @@ public partial class MainForm : Form
             Dock = DockStyle.Top,
             Height = 58,
             Padding = new Padding(12, 12, 12, 8),
-            ColumnCount = 8,
+            ColumnCount = 10,
             RowCount = 1,
             BackColor = Theme.Background
         };
@@ -155,6 +159,8 @@ public partial class MainForm : Form
         topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));       // browse
         topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));       // label
         topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));       // language
+        topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));       // label
+        topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));       // hearing impaired
         topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));       // scan
         topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));       // clear .nosub
         topBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));       // clear subtitles
@@ -196,6 +202,24 @@ public partial class MainForm : Form
         cmbLanguage.Items.AddRange(Languages);
         cmbLanguage.SelectedIndexChanged += CmbLanguage_SelectedIndexChanged;
 
+        // Item order follows HearingImpairedPreference (Avoid, Neutral, Prefer)
+        cmbHearingImpaired = new ComboBox
+        {
+            Anchor = AnchorStyles.Left,
+            Width = 100,
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            BackColor = Theme.SurfaceHigh,
+            ForeColor = Theme.Text,
+            FlatStyle = FlatStyle.Flat,
+            Font = _fontRegular,
+            Margin = new Padding(6, 0, 12, 0)
+        };
+        cmbHearingImpaired.Items.AddRange(new object[] { "Evitar", "Indiferente", "Preferir" });
+        _toolTip.SetToolTip(cmbHearingImpaired,
+            "Legendas para deficientes auditivos (HI/SDH, com descrição de sons):\n" +
+            "Evitar = −5 pontos, Indiferente = 0, Preferir = +5 pontos.\n" +
+            "Vale para as próximas buscas.");
+
         btnScan = CreateButton("Buscar legendas", 150, Theme.Accent, Color.White, Theme.AccentHover);
         btnScan.Click += BtnScan_Click;
 
@@ -216,9 +240,11 @@ public partial class MainForm : Form
         topBar.Controls.Add(btnBrowse, 2, 0);
         topBar.Controls.Add(CreateLabel("Idioma"), 3, 0);
         topBar.Controls.Add(cmbLanguage, 4, 0);
-        topBar.Controls.Add(btnScan, 5, 0);
-        topBar.Controls.Add(btnClearNoSub, 6, 0);
-        topBar.Controls.Add(btnClearSubs, 7, 0);
+        topBar.Controls.Add(CreateLabel("HI"), 5, 0);
+        topBar.Controls.Add(cmbHearingImpaired, 6, 0);
+        topBar.Controls.Add(btnScan, 7, 0);
+        topBar.Controls.Add(btnClearNoSub, 8, 0);
+        topBar.Controls.Add(btnClearSubs, 9, 0);
 
         // ---------- Bottom bar ----------
         var bottomBar = new TableLayoutPanel
@@ -766,6 +792,14 @@ public partial class MainForm : Form
         string path = paths[0];
         txtPath.Text = Directory.Exists(path) ? path : Path.GetDirectoryName(path) ?? path;
         BtnScan_Click(sender, e);
+    }
+
+    private void CmbHearingImpaired_SelectedIndexChanged(object? sender, EventArgs e)
+    {
+        if (cmbHearingImpaired.SelectedIndex >= 0)
+        {
+            _downloader.HearingImpairedPreference = (HearingImpairedPreference)cmbHearingImpaired.SelectedIndex;
+        }
     }
 
     private void CmbLanguage_SelectedIndexChanged(object? sender, EventArgs e)

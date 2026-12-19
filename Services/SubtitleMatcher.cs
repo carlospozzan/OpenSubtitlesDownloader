@@ -26,6 +26,14 @@ public enum EpisodeMatchMode
     ByTitle
 }
 
+/// <summary>How hearing-impaired (HI/SDH) subtitles are scored.</summary>
+public enum HearingImpairedPreference
+{
+    Avoid,
+    Neutral,
+    Prefer
+}
+
 public static class SubtitleMatcher
 {
     private static readonly Regex MediaExtensionRegex = new(
@@ -87,10 +95,11 @@ public static class SubtitleMatcher
         Sd480p
     }
 
+    // Sets, because a subtitle often lists several releases ("WEB-DL / BluRay", one file per release)
     private sealed record ReleaseProfile(
-        ReleaseSource Source,
-        ReleaseCodec Codec,
-        ReleaseResolution Resolution,
+        HashSet<ReleaseSource> Sources,
+        HashSet<ReleaseCodec> Codecs,
+        HashSet<ReleaseResolution> Resolutions,
         string? ReleaseGroup,
         HashSet<string> ExtraTags);
 
@@ -116,6 +125,12 @@ public static class SubtitleMatcher
         "10bit", "aac", "dts", "ac3", "ddp", "eac3", "atmos", "truehd",
         "amzn", "nf", "dsnp", "hmax", "atvp", "hulu",
         "proper", "repack", "extended", "unrated", "remastered", "yify", "yts", "eztv", "rarbg"
+    };
+
+    // Streaming services: different ones can differ in the opening logos, so a mismatch costs a little
+    private static readonly HashSet<string> StreamingServiceTags = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "amzn", "nf", "dsnp", "hmax", "atvp", "hulu"
     };
 
     // Trailing "(US)", "(UK)"... after a show name: kept for the API query but ignored when comparing titles
@@ -157,7 +172,8 @@ public static class SubtitleMatcher
         double videoFps = 0,
         MediaTitleInfo? mediaInfoOverride = null,
         bool requireTitleMatch = true,
-        EpisodeMatchMode episodeMode = EpisodeMatchMode.ByNumber)
+        EpisodeMatchMode episodeMode = EpisodeMatchMode.ByNumber,
+        HearingImpairedPreference hearingImpaired = HearingImpairedPreference.Avoid)
     {
         if (searchResponse == null || searchResponse.Data == null || !searchResponse.Data.Any())
             return new List<SubtitleData>();
@@ -191,7 +207,7 @@ public static class SubtitleMatcher
                 continue;
             }
 
-            sub.Attributes.ReleaseMatchScore = CalculateScore(sub, mediaInfo, videoProfile, videoFps);
+            sub.Attributes.ReleaseMatchScore = CalculateScore(sub, mediaInfo, videoProfile, videoFps, hearingImpaired);
             scoredData.Add(sub);
         }
 
@@ -281,49 +297,69 @@ public static class SubtitleMatcher
         return false;
     }
 
-    private static int CalculateScore(SubtitleData sub, MediaTitleInfo videoInfo, ReleaseProfile videoProfile, double videoFps)
+    // Weights. Timing depends on the cut (source, release group) and on the frame rate, not on the
+    // resolution or codec, which only hint at "same encode" and so weigh little.
+    private const int SourceMatchBonus = 25;
+    private const int SourceMismatchPenalty = -10;           // BluRay vs WEB: often only the studio logos differ
+    private const int BroadcastSourceMismatchPenalty = -20;  // HDTV/DVD vs anything else: recaps, ad breaks, PAL speed-up
+    private const int ResolutionMatchBonus = 5;
+    private const int CodecMatchBonus = 5;
+    private const int ReleaseGroupMatchBonus = 35;
+    private const int ExtraTagMatchBonus = 5;
+    private const int StreamingServiceMismatchPenalty = -3;
+    private const int FpsMatchBonus = 30;
+    private const int FpsMismatchPenalty = -25;
+    private const double FpsMatchTolerance = 0.01;           // 23.976 vs 24 drifts ~1 s every 17 min: not a match
+    private const double FpsMismatchThreshold = 0.1;         // between the two: uploaders often round, so 0
+    private const int MaxPopularityBonus = 10;
+    private const int HearingImpairedPoints = 5;
+
+    private static int CalculateScore(SubtitleData sub, MediaTitleInfo videoInfo, ReleaseProfile videoProfile, double videoFps,
+        HearingImpairedPreference hearingImpaired = HearingImpairedPreference.Avoid)
     {
         int score = 0;
         var attrs = sub.Attributes;
 
-        string subText = string.Join(" ",
+        // Release name and file names describe the release; comments may say "not for WEB" or "resynced from BluRay",
+        // so they count only for the release group
+        string releaseText = string.Join(" ",
             attrs.Release ?? string.Empty,
-            string.Join(" ", attrs.Files.Select(f => f.FileName)),
-            attrs.Comments ?? string.Empty);
+            string.Join(" ", attrs.Files.Select(f => f.FileName)));
+        string groupText = string.Join(" ", releaseText, attrs.Comments ?? string.Empty);
 
-        var subProfile = ParseReleaseProfile(subText, videoInfo.Title);
+        var subProfile = ParseReleaseProfile(releaseText, videoInfo.Title);
 
-        // Source match (BluRay vs WEB vs HDTV strongly affects cut timing)
-        if (videoProfile.Source != ReleaseSource.Unknown && subProfile.Source != ReleaseSource.Unknown)
+        // Source match (BluRay vs WEB vs HDTV strongly affects cut timing); any of the subtitle's sources may match
+        if (videoProfile.Sources.Count > 0 && subProfile.Sources.Count > 0)
         {
-            score += videoProfile.Source == subProfile.Source ? 25 : -10;
-        }
-
-        // Resolution & HD
-        if (videoProfile.Resolution != ReleaseResolution.Unknown)
-        {
-            if (subProfile.Resolution == videoProfile.Resolution)
+            if (videoProfile.Sources.Overlaps(subProfile.Sources))
             {
-                score += 15;
+                score += SourceMatchBonus;
             }
-
-            if (videoProfile.Resolution != ReleaseResolution.Sd480p)
+            else
             {
-                score += attrs.Hd ? 5 : -5;
+                bool broadcast = videoProfile.Sources.Concat(subProfile.Sources)
+                    .Any(s => s is ReleaseSource.Hdtv or ReleaseSource.DvdRip);
+                score += broadcast ? BroadcastSourceMismatchPenalty : SourceMismatchPenalty;
             }
         }
 
-        // Video codec family (e.g., x265/h265/HEVC)
-        if (videoProfile.Codec != ReleaseCodec.Unknown && subProfile.Codec == videoProfile.Codec)
+        // Resolution and codec: only a hint that it is the same encode
+        if (videoProfile.Resolutions.Overlaps(subProfile.Resolutions))
         {
-            score += 15;
+            score += ResolutionMatchBonus;
         }
 
-        // Release group match (e.g., LION, CtrlHD, r00t, ASAP)
+        if (videoProfile.Codecs.Overlaps(subProfile.Codecs))
+        {
+            score += CodecMatchBonus;
+        }
+
+        // Release group match (e.g., LION, CtrlHD, r00t, ASAP): the same group almost always means the same file
         if (!string.IsNullOrEmpty(videoProfile.ReleaseGroup) &&
-            Regex.IsMatch(subText, $@"(?<![a-z0-9]){Regex.Escape(videoProfile.ReleaseGroup)}(?![a-z0-9])", RegexOptions.IgnoreCase))
+            Regex.IsMatch(groupText, $@"(?<![a-z0-9]){Regex.Escape(videoProfile.ReleaseGroup)}(?![a-z0-9])", RegexOptions.IgnoreCase))
         {
-            score += 25;
+            score += ReleaseGroupMatchBonus;
         }
 
         // Secondary audio/edition/streaming tags
@@ -331,21 +367,29 @@ public static class SubtitleMatcher
         {
             if (subProfile.ExtraTags.Contains(tag))
             {
-                score += 5;
+                score += ExtraTagMatchBonus;
             }
+        }
+
+        // Different streaming services (AMZN vs NF) can differ in the opening logos
+        var videoServices = videoProfile.ExtraTags.Where(StreamingServiceTags.Contains).ToList();
+        var subServices = subProfile.ExtraTags.Where(StreamingServiceTags.Contains).ToList();
+        if (videoServices.Count > 0 && subServices.Count > 0 && !videoServices.Intersect(subServices, StringComparer.OrdinalIgnoreCase).Any())
+        {
+            score += StreamingServiceMismatchPenalty;
         }
 
         // Framerate match or explicit mismatch
         if (videoFps > 0 && attrs.Fps > 0)
         {
             double diff = Math.Abs(videoFps - attrs.Fps);
-            if (diff < 0.05)
+            if (diff < FpsMatchTolerance)
             {
-                score += 30;
+                score += FpsMatchBonus;
             }
-            else if (diff >= 0.1)
+            else if (diff >= FpsMismatchThreshold)
             {
-                score -= 25;
+                score += FpsMismatchPenalty;
             }
         }
 
@@ -384,12 +428,23 @@ public static class SubtitleMatcher
 
         if (attrs.HearingImpaired)
         {
-            score -= 5;
+            score += hearingImpaired switch
+            {
+                HearingImpairedPreference.Avoid => -HearingImpairedPoints,
+                HearingImpairedPreference.Prefer => HearingImpairedPoints,
+                _ => 0
+            };
         }
 
         if (attrs.FromTrusted)
         {
             score += 5;
+        }
+
+        // Popularity: a much-downloaded subtitle has been tested by more people (10 → 2, 1000 → 6, 100000 → 10)
+        if (attrs.DownloadCount > 1)
+        {
+            score += (int)Math.Min(MaxPopularityBonus, Math.Round(Math.Log10(attrs.DownloadCount) * 2));
         }
 
         return score;
@@ -404,22 +459,22 @@ public static class SubtitleMatcher
             scanText = Regex.Replace(text, escapedTokens, " ", RegexOptions.IgnoreCase);
         }
 
-        var source = ReleaseSource.Unknown;
-        if (BluRayRegex.IsMatch(scanText)) source = ReleaseSource.BluRay;
-        else if (WebRegex.IsMatch(scanText)) source = ReleaseSource.Web;
-        else if (HdtvRegex.IsMatch(scanText)) source = ReleaseSource.Hdtv;
-        else if (DvdRipRegex.IsMatch(scanText)) source = ReleaseSource.DvdRip;
+        var sources = new HashSet<ReleaseSource>();
+        if (BluRayRegex.IsMatch(scanText)) sources.Add(ReleaseSource.BluRay);
+        if (WebRegex.IsMatch(scanText)) sources.Add(ReleaseSource.Web);
+        if (HdtvRegex.IsMatch(scanText)) sources.Add(ReleaseSource.Hdtv);
+        if (DvdRipRegex.IsMatch(scanText)) sources.Add(ReleaseSource.DvdRip);
 
-        var codec = ReleaseCodec.Unknown;
-        if (X265Regex.IsMatch(scanText)) codec = ReleaseCodec.X265;
-        else if (X264Regex.IsMatch(scanText)) codec = ReleaseCodec.X264;
-        else if (XvidRegex.IsMatch(scanText)) codec = ReleaseCodec.Xvid;
+        var codecs = new HashSet<ReleaseCodec>();
+        if (X265Regex.IsMatch(scanText)) codecs.Add(ReleaseCodec.X265);
+        if (X264Regex.IsMatch(scanText)) codecs.Add(ReleaseCodec.X264);
+        if (XvidRegex.IsMatch(scanText)) codecs.Add(ReleaseCodec.Xvid);
 
-        var resolution = ReleaseResolution.Unknown;
-        if (Uhd2160Regex.IsMatch(scanText)) resolution = ReleaseResolution.Uhd2160p;
-        else if (Fhd1080Regex.IsMatch(scanText)) resolution = ReleaseResolution.Fhd1080p;
-        else if (Hd720Regex.IsMatch(scanText)) resolution = ReleaseResolution.Hd720p;
-        else if (Sd480Regex.IsMatch(scanText)) resolution = ReleaseResolution.Sd480p;
+        var resolutions = new HashSet<ReleaseResolution>();
+        if (Uhd2160Regex.IsMatch(scanText)) resolutions.Add(ReleaseResolution.Uhd2160p);
+        if (Fhd1080Regex.IsMatch(scanText)) resolutions.Add(ReleaseResolution.Fhd1080p);
+        if (Hd720Regex.IsMatch(scanText)) resolutions.Add(ReleaseResolution.Hd720p);
+        if (Sd480Regex.IsMatch(scanText)) resolutions.Add(ReleaseResolution.Sd480p);
 
         var extraTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var tag in ExtraReleaseTags)
@@ -431,7 +486,7 @@ public static class SubtitleMatcher
             }
         }
 
-        return new ReleaseProfile(source, codec, resolution, ExtractReleaseGroup(text), extraTags);
+        return new ReleaseProfile(sources, codecs, resolutions, ExtractReleaseGroup(text), extraTags);
     }
 
     private static string? ExtractReleaseGroup(string filename)
@@ -781,14 +836,9 @@ public static class SubtitleMatcher
         var profile = ParseReleaseProfile(filename, ParseMediaInfo(filename).Title);
         var tags = new List<string>(profile.ExtraTags);
 
-        if (profile.Source != ReleaseSource.Unknown)
-            tags.Add(profile.Source.ToString().ToLowerInvariant());
-
-        if (profile.Codec != ReleaseCodec.Unknown)
-            tags.Add(profile.Codec.ToString().ToLowerInvariant());
-
-        if (profile.Resolution != ReleaseResolution.Unknown)
-            tags.Add(profile.Resolution.ToString().ToLowerInvariant());
+        tags.AddRange(profile.Sources.Select(s => s.ToString().ToLowerInvariant()));
+        tags.AddRange(profile.Codecs.Select(c => c.ToString().ToLowerInvariant()));
+        tags.AddRange(profile.Resolutions.Select(r => r.ToString().ToLowerInvariant()));
 
         if (!string.IsNullOrEmpty(profile.ReleaseGroup))
             tags.Add(profile.ReleaseGroup);
